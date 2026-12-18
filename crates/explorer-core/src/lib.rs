@@ -1,7 +1,21 @@
 //! Core engine for `rexplorer`: compact directory storage, natural sorting,
 //! filtering, selection, file operations, and shell state models.
 
+pub mod format;
+pub mod model;
+pub mod selection;
+pub mod sort;
+
 use thiserror::Error;
+
+pub use format::{format_attrs_utf16, format_filetime_utf16, format_size_utf16, format_type_utf16};
+pub use model::{
+    EntryRef, EntryStore, FileFlags, FileMeta, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
+};
+pub use selection::{SelectedIndices, SelectionSet};
+pub use sort::{compare_entries, natural_cmp, SortColumn, SortDirection, SortSpec};
 
 /// Core error type shared across `explorer-core` subsystems.
 #[derive(Debug, Error)]
