@@ -7,22 +7,33 @@ use explorer_core::{
     format_attrs_utf16, format_filetime_utf16, format_size_utf16, format_type_utf16, DirectoryView,
     SelectionSet, ViewMode,
 };
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Controls::{
-    EM_SETSEL, LVCFMT_LEFT, LVCFMT_RIGHT, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW,
-    LVIF_IMAGE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS,
-    LVM_EDITLABELW, LVM_ENSUREVISIBLE, LVM_GETEDITCONTROL, LVM_GETITEMCOUNT, LVM_GETNEXTITEM,
-    LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
-    LVM_SETVIEW, LVNI_FOCUSED, LVNI_SELECTED, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL,
-    LVSIL_NORMAL, LVSIL_SMALL, LVS_EDITLABELS, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
-    LVS_EX_INFOTIP, LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS,
-    LV_VIEW_DETAILS, LV_VIEW_ICON, LV_VIEW_LIST, LV_VIEW_SMALLICON, NMLVDISPINFOW, NMLVFINDITEMW,
+use windows::core::{implement, Error, IUnknown, BSTR, PCWSTR, PWSTR, VARIANT};
+use windows::Win32::Foundation::{E_INVALIDARG, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Accessibility::{
+    IGridItemProvider, IGridItemProvider_Impl, IGridProvider, IGridProvider_Impl,
+    IRawElementProviderSimple, IRawElementProviderSimple_Impl, ProviderOptions,
+    ProviderOptions_OverrideProvider, ProviderOptions_ServerSideProvider,
+    UIA_ControlTypePropertyId, UIA_DataItemControlTypeId, UIA_GridItemPatternId, UIA_GridPatternId,
+    UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_NamePropertyId,
+    UiaHostProviderFromHwnd, UiaReturnRawElementProvider, UiaRootObjectId, UIA_PATTERN_ID,
+    UIA_PROPERTY_ID,
 };
+use windows::Win32::UI::Controls::{
+    EM_SETSEL, HDM_GETITEMCOUNT, LVCFMT_LEFT, LVCFMT_RIGHT, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT,
+    LVCF_WIDTH, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
+    LVM_DELETEALLITEMS, LVM_EDITLABELW, LVM_ENSUREVISIBLE, LVM_GETEDITCONTROL, LVM_GETHEADER,
+    LVM_GETITEMCOUNT, LVM_GETITEMTEXTW, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_REDRAWITEMS,
+    LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT,
+    LVM_SETITEMSTATE, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVM_SETVIEW, LVNI_FOCUSED,
+    LVNI_SELECTED, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL, LVSIL_NORMAL, LVSIL_SMALL,
+    LVS_EDITLABELS, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP, LVS_OWNERDATA,
+    LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LV_VIEW_DETAILS, LV_VIEW_ICON,
+    LV_VIEW_LIST, LV_VIEW_SMALLICON, NMLVDISPINFOW, NMLVFINDITEMW,
+};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetWindowTextW, SendMessageW, HMENU, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD,
-    WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, GetWindowTextW, SendMessageW, HMENU, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_GETOBJECT, WM_NCDESTROY, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
 };
 
 use crate::icons::IconCache;
@@ -105,6 +116,9 @@ impl VirtualListView {
         let lv = Self { hwnd };
         lv.apply_theme(theme);
         let _ = set_accessible_name(hwnd, "File list");
+        // SAFETY: Installs ComCtl32 subclass exposing O(1) UIA `IGridProvider` over `LVS_OWNERDATA`;
+        // automatically removed in `WM_NCDESTROY`.
+        let _ = unsafe { SetWindowSubclass(hwnd, Some(listview_uia_subclass_proc), 1, 0) };
         Ok(lv)
     }
 
@@ -407,4 +421,184 @@ impl VirtualListView {
             );
         }
     }
+}
+
+/// UIA override provider supplying O(1) `IGridProvider` over a virtual `LVS_OWNERDATA`
+/// `SysListView32` while delegating all other properties and patterns to the native proxy.
+#[implement(IRawElementProviderSimple, IGridProvider)]
+struct ListViewGridOverrideProvider {
+    hwnd: HWND,
+}
+
+impl IRawElementProviderSimple_Impl for ListViewGridOverrideProvider_Impl {
+    fn ProviderOptions(&self) -> windows::core::Result<ProviderOptions> {
+        Ok(ProviderOptions(
+            ProviderOptions_ServerSideProvider.0 | ProviderOptions_OverrideProvider.0,
+        ))
+    }
+
+    fn GetPatternProvider(&self, patternid: UIA_PATTERN_ID) -> windows::core::Result<IUnknown> {
+        if patternid == UIA_GridPatternId {
+            // SAFETY: `self` is a valid COM `#[implement]` instance implementing `IGridProvider`.
+            unsafe { self.cast() }
+        } else {
+            Err(Error::empty())
+        }
+    }
+
+    fn GetPropertyValue(&self, _propertyid: UIA_PROPERTY_ID) -> windows::core::Result<VARIANT> {
+        Ok(VARIANT::default())
+    }
+
+    fn HostRawElementProvider(&self) -> windows::core::Result<IRawElementProviderSimple> {
+        // SAFETY: Delegates non-overridden properties/patterns/children to native `SysListView32`.
+        unsafe { UiaHostProviderFromHwnd(self.hwnd) }
+    }
+}
+
+impl IGridProvider_Impl for ListViewGridOverrideProvider_Impl {
+    fn RowCount(&self) -> windows::core::Result<i32> {
+        // SAFETY: `self.hwnd` is a live `SysListView32`; `LVM_GETITEMCOUNT` is O(1).
+        let count = unsafe { SendMessageW(self.hwnd, LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0)) }.0;
+        Ok(count.max(0) as i32)
+    }
+
+    fn ColumnCount(&self) -> windows::core::Result<i32> {
+        // SAFETY: Queries header control attached to `SysListView32`.
+        let hdr_raw = unsafe { SendMessageW(self.hwnd, LVM_GETHEADER, WPARAM(0), LPARAM(0)) }.0;
+        if hdr_raw == 0 {
+            return Ok(1);
+        }
+        // SAFETY: Valid child header HWND; `HDM_GETITEMCOUNT` is O(1).
+        let cols = unsafe {
+            SendMessageW(
+                HWND(hdr_raw as *mut _),
+                HDM_GETITEMCOUNT,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        }
+        .0;
+        Ok(cols.max(1) as i32)
+    }
+
+    fn GetItem(&self, row: i32, column: i32) -> windows::core::Result<IRawElementProviderSimple> {
+        let rows = self.RowCount()?;
+        let cols = self.ColumnCount()?;
+        if row < 0 || row >= rows || column < 0 || column >= cols {
+            return Err(Error::from(E_INVALIDARG));
+        }
+        let mut buf = [0u16; 512];
+        let mut lvi = LVITEMW {
+            iSubItem: column,
+            pszText: PWSTR(buf.as_mut_ptr()),
+            cchTextMax: buf.len() as i32,
+            ..LVITEMW::default()
+        };
+        // SAFETY: Synchronous `LVM_GETITEMTEXTW` into stack buffer; triggers O(1) `LVN_GETDISPINFOW`.
+        let len = unsafe {
+            SendMessageW(
+                self.hwnd,
+                LVM_GETITEMTEXTW,
+                WPARAM(row as usize),
+                LPARAM(std::ptr::from_mut(&mut lvi) as isize),
+            )
+        }
+        .0
+        .max(0) as usize;
+        let text = from_wide(&buf[..len.min(buf.len())]);
+        Ok(ListViewGridCellProvider {
+            hwnd: self.hwnd,
+            row,
+            column,
+            text,
+        }
+        .into())
+    }
+}
+
+#[implement(IRawElementProviderSimple, IGridItemProvider)]
+struct ListViewGridCellProvider {
+    hwnd: HWND,
+    row: i32,
+    column: i32,
+    text: String,
+}
+
+impl IRawElementProviderSimple_Impl for ListViewGridCellProvider_Impl {
+    fn ProviderOptions(&self) -> windows::core::Result<ProviderOptions> {
+        Ok(ProviderOptions_ServerSideProvider)
+    }
+
+    fn GetPatternProvider(&self, patternid: UIA_PATTERN_ID) -> windows::core::Result<IUnknown> {
+        if patternid == UIA_GridItemPatternId {
+            // SAFETY: `self` is a valid COM `#[implement]` instance implementing `IGridItemProvider`.
+            unsafe { self.cast() }
+        } else {
+            Err(Error::empty())
+        }
+    }
+
+    fn GetPropertyValue(&self, propertyid: UIA_PROPERTY_ID) -> windows::core::Result<VARIANT> {
+        if propertyid == UIA_NamePropertyId {
+            return Ok(VARIANT::from(BSTR::from(self.text.as_str())));
+        }
+        if propertyid == UIA_ControlTypePropertyId {
+            return Ok(VARIANT::from(UIA_DataItemControlTypeId.0));
+        }
+        if propertyid == UIA_IsContentElementPropertyId
+            || propertyid == UIA_IsControlElementPropertyId
+        {
+            return Ok(VARIANT::from(true));
+        }
+        Ok(VARIANT::default())
+    }
+
+    fn HostRawElementProvider(&self) -> windows::core::Result<IRawElementProviderSimple> {
+        Err(Error::empty())
+    }
+}
+
+impl IGridItemProvider_Impl for ListViewGridCellProvider_Impl {
+    fn Row(&self) -> windows::core::Result<i32> {
+        Ok(self.row)
+    }
+
+    fn Column(&self) -> windows::core::Result<i32> {
+        Ok(self.column)
+    }
+
+    fn RowSpan(&self) -> windows::core::Result<i32> {
+        Ok(1)
+    }
+
+    fn ColumnSpan(&self) -> windows::core::Result<i32> {
+        Ok(1)
+    }
+
+    fn ContainingGrid(&self) -> windows::core::Result<IRawElementProviderSimple> {
+        Ok(ListViewGridOverrideProvider { hwnd: self.hwnd }.into())
+    }
+}
+
+unsafe extern "system" fn listview_uia_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid_subclass: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    if msg == WM_GETOBJECT && (lparam.0 as i32) == UiaRootObjectId {
+        let provider: IRawElementProviderSimple = ListViewGridOverrideProvider { hwnd }.into();
+        // SAFETY: Returns override provider for `UiaRootObjectId`; UIA owns the returned COM ref.
+        return unsafe { UiaReturnRawElementProvider(hwnd, wparam, lparam, &provider) };
+    }
+    if msg == WM_NCDESTROY {
+        // SAFETY: Removes our subclass before window teardown completes.
+        let _ =
+            unsafe { RemoveWindowSubclass(hwnd, Some(listview_uia_subclass_proc), uid_subclass) };
+    }
+    // SAFETY: Standard ComCtl32 subclass chain call.
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }

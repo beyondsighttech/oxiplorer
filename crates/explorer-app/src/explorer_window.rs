@@ -487,8 +487,8 @@ impl ExplorerWindow {
                 0x20,
             );
         }
-        self.store = store;
-        self.view.set_store(Arc::new(self.store.clone()));
+        self.store = EntryStore::new();
+        self.view.set_store(Arc::new(store));
         self.list.set_item_count(self.view.visible_len());
         self.list.set_focus_and_select(0, true);
         self.update_title_and_chrome();

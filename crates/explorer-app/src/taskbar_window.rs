@@ -40,10 +40,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer, MoveWindow,
-    PostMessageW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
-    TrackPopupMenuEx, GWLP_USERDATA, HMENU, HSHELL_REDRAW, HSHELL_TASKMAN, HSHELL_WINDOWACTIVATED,
-    HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SW_HIDE, SW_SHOW,
+    PostMessageW, PostQuitMessage, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowTextW,
+    ShowWindow, TrackPopupMenuEx, GWLP_USERDATA, HMENU, HSHELL_REDRAW, HSHELL_TASKMAN,
+    HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SW_HIDE, SW_SHOW,
     SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
     WM_CONTEXTMENU, WM_COPYDATA, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_INPUTLANGCHANGE, WM_LBUTTONUP,
     WM_NCDESTROY, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETFONT, WM_SETTINGCHANGE, WM_TIMER,
@@ -521,7 +521,9 @@ impl TaskbarWindow {
 
         let tray_item_w = scale_dpi(52, self.dpi);
         let tray_w = (self.tray_buttons.len() as i32) * (tray_item_w + 2);
-        let clamped_tray_w = tray_w.min(scale_dpi(260, self.dpi));
+        let clamped_tray_w = tray_w
+            .max(scale_dpi(28, self.dpi))
+            .min(scale_dpi(260, self.dpi));
         rx -= clamped_tray_w;
         // SAFETY: Positions `TrayNotifyWnd` container and its tray icon child buttons.
         unsafe {
@@ -1062,13 +1064,14 @@ unsafe extern "system" fn taskbar_wnd_proc(
                 return LRESULT(0);
             }
             WM_NCDESTROY => {
-                // SAFETY: Cleans up timers, GDI font, and owned `TaskbarWindow` allocation once.
+                // SAFETY: Cleans up timers, GDI font, owned `TaskbarWindow`, and exits shell message loop.
                 unsafe {
                     let _ = KillTimer(hwnd, TIMER_CLOCK_AND_SENSORS);
                     let _ = KillTimer(hwnd, TIMER_WINDOW_SYNC);
                     delete_font(tb.font);
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     drop(Box::from_raw(raw as *mut TaskbarWindow));
+                    PostQuitMessage(0);
                 }
                 return LRESULT(0);
             }
