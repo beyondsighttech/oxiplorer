@@ -512,7 +512,7 @@ impl EntryStore {
 /// names (`foo.`) return [`NO_EXT_OFFSET`]. Because `.` (`0x2E`), `/` (`0x2F`), and `\`
 /// (`0x5C`) are ASCII bytes, they never appear as UTF-8 continuation bytes, so the returned
 /// offset is always a valid UTF-8 char boundary.
-fn compute_ext_offset(name: &str, is_dir: bool) -> u16 {
+pub(crate) fn compute_ext_offset(name: &str, is_dir: bool) -> u16 {
     if is_dir {
         return NO_EXT_OFFSET;
     }
