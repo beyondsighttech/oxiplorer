@@ -1,5 +1,11 @@
 //! Safe Win32, COM, DWM, UIA, and Windows Shell wrappers for `rexplorer`.
 
+pub mod icons;
+pub mod ipc;
+pub mod theme;
+pub mod uia;
+pub mod window;
+
 use thiserror::Error;
 
 /// Error type for Win32 and COM boundary operations.
@@ -11,6 +17,9 @@ pub enum Win32Error {
     /// A core engine error occurred.
     #[error("Core error: {0}")]
     Core(#[from] explorer_core::CoreError),
+    /// An invalid argument or precondition was supplied.
+    #[error("Invalid argument: {0}")]
+    InvalidInput(String),
 }
 
 /// Convenience result alias for `explorer-win32`.
