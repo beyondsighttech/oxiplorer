@@ -346,25 +346,24 @@ impl EntryStore {
         }
     }
 
-    /// Appends a directory entry and returns its zero-based `u32` index.
+    /// Attempts to append a directory entry and return its zero-based `u32` index.
     ///
-    /// # Panics
-    ///
-    /// Panics if the store exceeds `u32::MAX` entries, if `name.len() > u16::MAX`, or if
-    /// the contiguous name arena exceeds `u32::MAX` bytes.
-    pub fn push(
+    /// Returns `None` without mutating store state if the store would exceed `u32::MAX`
+    /// entries, if `name.len() > u16::MAX` UTF-8 bytes, or if the contiguous name arena
+    /// would exceed `u32::MAX` bytes.
+    pub fn try_push(
         &mut self,
         name: &str,
         size: u64,
         modified_ft: u64,
         created_ft: u64,
         attributes: u32,
-    ) -> u32 {
-        let idx = u32::try_from(self.entries.len()).expect("EntryStore entry count overflowed u32");
-        let name_offset =
-            u32::try_from(self.name_utf8.len()).expect("EntryStore name arena overflowed u32");
-        let name_len =
-            u16::try_from(name.len()).expect("EntryStore entry name exceeded u16::MAX bytes");
+    ) -> Option<u32> {
+        let idx = u32::try_from(self.entries.len()).ok()?;
+        let name_offset = u32::try_from(self.name_utf8.len()).ok()?;
+        let name_len = u16::try_from(name.len()).ok()?;
+        let new_arena_len = self.name_utf8.len().checked_add(name.len())?;
+        u32::try_from(new_arena_len).ok()?;
 
         let flags = FileFlags::from_attributes(attributes);
         let ext_offset = compute_ext_offset(name, flags.is_dir());
@@ -380,7 +379,26 @@ impl EntryStore {
             ext_offset,
             flags,
         });
-        idx
+        Some(idx)
+    }
+
+    /// Appends a directory entry and returns its zero-based `u32` index.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the store exceeds `u32::MAX` entries, if `name.len() > u16::MAX`, or if
+    /// the contiguous name arena exceeds `u32::MAX` bytes. For fallible insertion of
+    /// potentially oversized paths, use [`EntryStore::try_push`].
+    pub fn push(
+        &mut self,
+        name: &str,
+        size: u64,
+        modified_ft: u64,
+        created_ft: u64,
+        attributes: u32,
+    ) -> u32 {
+        self.try_push(name, size, modified_ft, created_ft, attributes)
+            .expect("EntryStore capacity exceeded (u32 entry count/arena or u16 name length)")
     }
 
     /// Returns the number of entries stored.
@@ -642,5 +660,74 @@ mod tests {
             assert_eq!(store.name(idx), name);
             assert_eq!(store.ext(idx), expected_ext, "wrong ext for {name:?}");
         }
+    }
+
+    #[test]
+    fn test_entry_store_long_paths_and_try_push_overflow() {
+        let mut store = EntryStore::new();
+
+        // 1. Long path > 260 chars (Windows MAX_PATH) with Unicode and multiple dots.
+        let over_max_path = format!(
+            "{}दस्तावेज़\\🚀report.v1.tar.gz",
+            "nested_folder_segment\\".repeat(14)
+        );
+        assert!(over_max_path.chars().count() > 260);
+        let idx_260 = store
+            .try_push(&over_max_path, 123, 456, 789, FILE_ATTRIBUTE_ARCHIVE)
+            .expect("long path > 260 chars must fit");
+        assert_eq!(idx_260, 0);
+        assert_eq!(store.name(idx_260), over_max_path);
+        assert_eq!(store.ext(idx_260), "gz");
+
+        // 2. 32,767-char Windows NT extended-length path with Unicode + dots.
+        let prefix = "दस्तावेज़\\";
+        let suffix = "\\🚀final.v2.parquet";
+        let pad_chars = 32_767 - prefix.chars().count() - suffix.chars().count();
+        let extended_32k = format!("{prefix}{}{suffix}", "a".repeat(pad_chars));
+        assert_eq!(extended_32k.chars().count(), 32_767);
+        assert!(extended_32k.len() <= usize::from(u16::MAX));
+        let idx_32k = store
+            .try_push(&extended_32k, 4096, 1000, 900, FILE_ATTRIBUTE_ARCHIVE)
+            .expect("32,767-char extended path within u16::MAX bytes must fit");
+        assert_eq!(idx_32k, 1);
+        assert_eq!(store.name(idx_32k), extended_32k);
+        assert_eq!(store.ext(idx_32k), "parquet");
+
+        // 3. Exact u16::MAX (65,535) UTF-8 byte boundary succeeds without sentinel collision.
+        let exact_max_bytes = format!("{}.rs", "x".repeat(usize::from(u16::MAX) - 3));
+        assert_eq!(exact_max_bytes.len(), usize::from(u16::MAX));
+        let idx_exact = store
+            .try_push(&exact_max_bytes, 1, 2, 3, 0)
+            .expect("exact u16::MAX UTF-8 byte path must succeed");
+        assert_eq!(idx_exact, 2);
+        assert_eq!(store.name(idx_exact), exact_max_bytes);
+        assert_eq!(store.ext(idx_exact), "rs");
+
+        // 4. Valid NT extended-length path exceeding u16::MAX UTF-8 bytes (22,000 3-byte
+        //    Devanagari chars = 66,000 UTF-8 bytes): try_push must return None cleanly
+        //    without panicking or mutating store state.
+        let oversized_utf8 = format!("{}.txt", "द".repeat(22_000));
+        assert!(oversized_utf8.chars().count() < 32_767);
+        assert!(oversized_utf8.len() > usize::from(u16::MAX));
+
+        let len_before = store.len();
+        let mem_before = store.memory_bytes();
+        assert_eq!(store.try_push(&oversized_utf8, 99, 10, 20, 0), None);
+        assert_eq!(store.len(), len_before);
+        assert_eq!(store.memory_bytes(), mem_before);
+        assert_eq!(store.name(idx_260), over_max_path);
+        assert_eq!(store.ext(idx_260), "gz");
+        assert_eq!(store.name(idx_32k), extended_32k);
+        assert_eq!(store.ext(idx_32k), "parquet");
+        assert_eq!(store.name(idx_exact), exact_max_bytes);
+        assert_eq!(store.ext(idx_exact), "rs");
+
+        // Subsequent valid insert still works cleanly at the next sequential index.
+        let idx_after = store
+            .try_push("still_ok.md", 5, 6, 7, 0)
+            .expect("store must remain usable after failed try_push");
+        assert_eq!(idx_after, 3);
+        assert_eq!(store.name(idx_after), "still_ok.md");
+        assert_eq!(store.ext(idx_after), "md");
     }
 }

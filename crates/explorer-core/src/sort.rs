@@ -505,4 +505,51 @@ mod tests {
         });
         assert_eq!(idx, vec![c, b, a]);
     }
+
+    #[test]
+    fn test_natural_cmp_long_paths_unicode_and_dots() {
+        // Long paths > 260 chars (MAX_PATH) with Unicode, dots, and numeric runs.
+        let deep_prefix = format!("{}दस्तावेज़\\", "dir_segment_12345\\".repeat(16));
+        let p2 = format!("{deep_prefix}🚀report.v2.tar.gz");
+        let p10 = format!("{deep_prefix}🚀report.v10.tar.gz");
+        let p100 = format!("{deep_prefix}🚀Report.v100.tar.gz");
+        assert!(p2.chars().count() > 260);
+
+        assert_eq!(natural_cmp(&p2, &p10), Ordering::Less);
+        assert_eq!(natural_cmp(&p10, &p100), Ordering::Less);
+        assert_eq!(natural_cmp(&p2, &p100), Ordering::Less);
+
+        // 32,767-char extended-length paths with Unicode + dots + trailing natural numbers.
+        let ext_prefix = "दस्तावेज़\\";
+        let tail_2 = "\\🚀file.2.txt";
+        let tail_02 = "\\🚀file.02.txt";
+        let tail_10 = "\\🚀file.10.txt";
+        let pad_len = 32_767 - ext_prefix.chars().count() - tail_10.chars().count();
+        let long_prefix = format!("{ext_prefix}{}", "a".repeat(pad_len));
+        let long_2 = format!("{long_prefix}{tail_2}");
+        let long_02 = format!("{long_prefix}{tail_02}");
+        let long_10 = format!("{long_prefix}{tail_10}");
+        assert_eq!(long_02.chars().count(), 32_767);
+        assert_eq!(long_10.chars().count(), 32_767);
+        assert_eq!(natural_cmp(&long_02, &long_2), Ordering::Less);
+        assert_eq!(natural_cmp(&long_2, &long_10), Ordering::Less);
+        assert_eq!(natural_cmp(&long_02, &long_10), Ordering::Less);
+
+        // Sort long-path entries via EntryStore + compare_entries.
+        let mut store = EntryStore::new();
+        let i100 = store.push(&p100, 100, 1, 1, FILE_ATTRIBUTE_ARCHIVE);
+        let i2 = store.push(&p2, 2, 1, 1, FILE_ATTRIBUTE_ARCHIVE);
+        let i10 = store.push(&p10, 10, 1, 1, FILE_ATTRIBUTE_ARCHIVE);
+        let i_ext10 = store.push(&long_10, 10, 1, 1, FILE_ATTRIBUTE_ARCHIVE);
+        let i_ext2 = store.push(&long_2, 2, 1, 1, FILE_ATTRIBUTE_ARCHIVE);
+        let i_ext02 = store.push(&long_02, 2, 1, 1, FILE_ATTRIBUTE_ARCHIVE);
+
+        let mut order = vec![i100, i2, i10];
+        order.sort_by(|&a, &b| compare_entries(&store, a, b, SortSpec::default()));
+        assert_eq!(order, vec![i2, i10, i100]);
+
+        let mut ext_order = vec![i_ext10, i_ext2, i_ext02];
+        ext_order.sort_by(|&a, &b| compare_entries(&store, a, b, SortSpec::default()));
+        assert_eq!(ext_order, vec![i_ext02, i_ext2, i_ext10]);
+    }
 }

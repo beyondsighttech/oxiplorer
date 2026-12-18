@@ -415,4 +415,47 @@ mod tests {
         sel.clear();
         assert_eq!(sel.selected_count(), 0);
     }
+
+    #[test]
+    fn test_selection_set_multiword_range_middle_loop() {
+        // 300 rows = 5 u64 words (words 0..=4).
+        let mut sel = SelectionSet::new(300);
+
+        // Pre-select bits outside range (word 0 and word 3), partial bits in word 1
+        // (64..=127), and all 64 bits in word 2 (128..=191) to exercise both branches
+        // of the middle-word loop (`prev != u64::MAX` and `prev == u64::MAX`).
+        sel.set(5, true);
+        sel.set(64, true);
+        sel.set(100, true);
+        sel.set(127, true);
+        sel.select_range(128, 191, false);
+        sel.set(250, true);
+        assert_eq!(sel.selected_count(), 1 + 3 + 64 + 1);
+
+        // Spans word 0 (10..=63), word 1 (64..=127, partially set), word 2 (128..=191,
+        // already full), and word 3 (192..=200).
+        sel.select_range(10, 200, false);
+        assert_eq!(sel.selected_count(), 1 + 191 + 1);
+
+        let mut expected = vec![5usize];
+        expected.extend(10..=200);
+        expected.push(250);
+        assert_eq!(sel.selected_indices().collect::<Vec<_>>(), expected);
+        assert!(!sel.is_selected(9));
+        assert!(sel.is_selected(10));
+        assert!(sel.is_selected(100));
+        assert!(sel.is_selected(150));
+        assert!(sel.is_selected(200));
+        assert!(!sel.is_selected(201));
+
+        // Reverse 5-word range with clear_others = true (words 0..=4).
+        sel.select_range(260, 10, true);
+        assert_eq!(sel.selected_count(), 251);
+        assert_eq!(
+            sel.selected_indices().collect::<Vec<_>>(),
+            (10..=260).collect::<Vec<_>>()
+        );
+        assert!(!sel.is_selected(5));
+        assert!(!sel.is_selected(261));
+    }
 }
