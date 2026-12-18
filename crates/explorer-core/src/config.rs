@@ -1,0 +1,135 @@
+//! Persistent JSON configuration for `rexplorer` (pins, preferences, Run MRU).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::sort::SortSpec;
+use crate::CoreResult;
+
+/// Target launched by a pinned Start Menu or Taskbar item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppTarget {
+    /// Classic Win32 executable or `.lnk` shortcut path.
+    Win32Path(PathBuf),
+    /// Packaged UWP/MSIX Application User Model ID (`FOLDERID_AppsFolder`).
+    UwpAumid(String),
+}
+
+/// Pinned application entry stored in `config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedApp {
+    /// Accessible display name shown on Start/Taskbar.
+    pub name: String,
+    /// Launch target (Win32 path or UWP AUMID).
+    pub target: AppTarget,
+}
+
+/// File list view layout mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ViewMode {
+    /// Multi-column details table (default, best for screen readers).
+    #[default]
+    Details,
+    /// Compact multi-column list.
+    List,
+    /// Small system icons.
+    SmallIcons,
+    /// Large system icons.
+    LargeIcons,
+}
+
+/// Persisted user configuration for `rexplorer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    /// Pinned Quick Access folders.
+    pub quick_access: Vec<PathBuf>,
+    /// Saved UNC network shortcuts (e.g. `\\server\share`).
+    pub saved_network: Vec<String>,
+    /// Pinned Start Menu entries.
+    pub start_pins: Vec<PinnedApp>,
+    /// Pinned Taskbar entries.
+    pub taskbar_pins: Vec<PinnedApp>,
+    /// Most-recently-used commands in the `Win+R` Run dialog.
+    pub run_mru: Vec<String>,
+    /// Whether hidden and system files are displayed.
+    pub show_hidden: bool,
+    /// Whether filename extensions are always displayed.
+    pub show_extensions: bool,
+    /// Active file list view mode.
+    pub view_mode: ViewMode,
+    /// Default directory sort specification.
+    pub sort: SortSpec,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            quick_access: Vec::new(),
+            saved_network: Vec::new(),
+            start_pins: Vec::new(),
+            taskbar_pins: Vec::new(),
+            run_mru: Vec::new(),
+            show_hidden: false,
+            show_extensions: true,
+            view_mode: ViewMode::Details,
+            sort: SortSpec::default(),
+        }
+    }
+}
+
+impl AppConfig {
+    /// Loads configuration from `path`, returning defaults when missing or invalid.
+    #[must_use]
+    pub fn load(path: &Path) -> Self {
+        match fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// Saves configuration atomically as pretty-printed JSON.
+    pub fn save(&self, path: &Path) -> CoreResult<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, json)?;
+        if let Err(err) = fs::rename(&tmp, path) {
+            // Fallback on Windows if target exists and atomic rename returned an error.
+            let _ = fs::remove_file(path);
+            if fs::rename(&tmp, path).is_err() {
+                let _ = fs::remove_file(&tmp);
+                return Err(err.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Pushes a Run dialog command to the front of `run_mru`, deduplicating and capping at 25.
+    pub fn push_run_mru(&mut self, cmd: String) {
+        let trimmed = cmd.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.run_mru.retain(|x| !x.eq_ignore_ascii_case(trimmed));
+        self.run_mru.insert(0, trimmed.to_string());
+        self.run_mru.truncate(25);
+    }
+
+    /// Returns the default `%APPDATA%\rust-explorer\config.json` path.
+    #[must_use]
+    pub fn default_config_path() -> PathBuf {
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("rust-explorer").join("config.json")
+    }
+}
