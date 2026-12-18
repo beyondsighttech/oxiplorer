@@ -1,0 +1,2213 @@
+//! Win 11 + Classic tabbed File Explorer window wiring `explorer-core` (1M-row engine,
+//! async streaming enumeration, live watcher, parallel search, Undo/Redo, ZIP, Recycle Bin)
+//! and `explorer-win32` (virtual `SysListView32`, `SysTreeView32`, classic `IContextMenu`,
+//! UIA live announcements, High Contrast / Dark / Mica theme, clipboard, and OLE Drag & Drop).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::thread;
+
+use crossbeam_channel::{unbounded, Receiver, Sender};
+use explorer_core::{
+    compress_to_zip, enumerate_recycle_bin_dir, extract_zip, spawn_directory_enum,
+    spawn_recursive_search, AppConfig, DirectoryView, DirectoryWatcher, EntryStore, EnumEvent,
+    FileOpBackend, FilterQuery, GenerationCounter, Location, RecycleItem, SearchEvent, SearchHit,
+    SortColumn, SortDirection, SortSpec, TabManager, UndoRecord, UndoStack, ViewMode, WatchEvent,
+    FILE_ATTRIBUTE_DIRECTORY,
+};
+use explorer_win32::clipboard::{
+    clipboard_copy_files, clipboard_copy_text, clipboard_read_files, DropEffect,
+};
+use explorer_win32::context_menu::{
+    show_classic_context_menu, ContextMenuResult, CustomMenuAction,
+};
+use explorer_win32::dnd::{register_drop_target, revoke_drop_target};
+use explorer_win32::icons::IconCache;
+use explorer_win32::listview::VirtualListView;
+use explorer_win32::shell_ops::{
+    connect_network_share_interactive, enumerate_drives, enumerate_mapped_network_drives,
+    shell_execute, show_properties_dialog, WindowsShellOpBackend,
+};
+use explorer_win32::theme::{
+    apply_control_theme, apply_window_theme, detect_theme, init_app_dark_mode_menus, ThemeState,
+};
+use explorer_win32::treeview::{NavTreeView, TreeNodeKind};
+use explorer_win32::uia::{set_accessible_name, UiaAnnouncer};
+use explorer_win32::window::{
+    create_ui_font, current_hinstance, delete_font, from_wide, init_common_controls,
+    register_window_class, scale_dpi, to_wide, window_dpi,
+};
+use explorer_win32::Win32Result;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateSolidBrush, DeleteObject, FillRect, InvalidateRect, UpdateWindow, HFONT,
+};
+use windows::Win32::UI::Controls::{
+    LVM_GETEDITCONTROL, LVM_GETITEMRECT, LVN_BEGINLABELEDITW, LVN_COLUMNCLICK, LVN_ENDLABELEDITW,
+    LVN_GETDISPINFOW, LVN_ITEMCHANGED, LVN_ODFINDITEMW, NMHDR, NMITEMACTIVATE, NMLISTVIEW,
+    NMLVDISPINFOW, NMLVFINDITEMW, NMTREEVIEWW, NM_DBLCLK, NM_RCLICK, SB_SETTEXTW, TCN_SELCHANGE,
+    TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, GetKeyState, SetFocus, VK_APPS, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F10,
+    VK_F2, VK_F4, VK_F5, VK_F6, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GetClientRect, GetCursorPos, GetWindowLongPtrW, IsChild, MoveWindow, PostMessageW,
+    PostQuitMessage, SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenuEx,
+    CW_USEDEFAULT, EN_CHANGE, GWLP_USERDATA, HMENU, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSKEYDOWN, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+};
+
+use crate::address_bar::{
+    AddressBar, ID_BTN_BACK, ID_BTN_FORWARD, ID_BTN_REFRESH, ID_BTN_UP, ID_EDIT_SEARCH,
+};
+use crate::command_bar::{
+    CommandBar, ID_CMD_COPY, ID_CMD_CUT, ID_CMD_DELETE, ID_CMD_NEW_FILE, ID_CMD_NEW_FOLDER,
+    ID_CMD_PASTE, ID_CMD_RECYCLE_RESTORE, ID_CMD_RENAME, ID_CMD_SORT, ID_CMD_UNZIP, ID_CMD_VIEW,
+    ID_CMD_ZIP,
+};
+use crate::dialogs::{confirm_destructive_action, pick_folder_dialog};
+use crate::tab_bar::{TabBar, ID_BTN_CLOSE_TAB, ID_BTN_NEW_TAB, ID_TAB_CONTROL};
+
+pub const EXPLORER_WINDOW_CLASS: &str = "RexplorerMainWindow";
+
+const ID_TREE_NAV: usize = 2301;
+const ID_LIST_FILES: usize = 2302;
+const ID_STATUS_BAR: usize = 2303;
+
+const WM_APP_ENUM_BATCH: u32 = WM_APP + 1;
+const WM_APP_WATCH_EVENT: u32 = WM_APP + 2;
+const WM_APP_SEARCH_BATCH: u32 = WM_APP + 3;
+const WM_APP_ICON_READY: u32 = WM_APP + 4;
+const WM_APP_OP_DONE: u32 = WM_APP + 5;
+const WM_APP_OPEN_TAB: u32 = WM_APP + 6;
+const WM_APP_DROP_FILES: u32 = WM_APP + 7;
+
+const CUSTOM_OPEN_NEW_TAB: u32 = 1;
+const CUSTOM_COPY_FULL_PATH: u32 = 2;
+
+type PendingTabMap = HashMap<isize, Vec<(Location, Option<String>)>>;
+
+thread_local! {
+    static OPEN_EXPLORER_HWNDS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+    static QUIT_ON_LAST_CLOSE: RefCell<bool> = const { RefCell::new(true) };
+    static PENDING_TAB_REQUESTS: RefCell<PendingTabMap> = RefCell::new(HashMap::new());
+}
+
+/// Configures whether closing the last Explorer window posts `WM_QUIT` (true in standalone mode,
+/// false when hosted inside a persistent `--shell` session).
+pub fn set_quit_on_last_close(quit: bool) {
+    QUIT_ON_LAST_CLOSE.with(|cell| *cell.borrow_mut() = quit);
+}
+
+/// Returns the most recently opened live Explorer window HWND, if any.
+#[must_use]
+pub fn active_explorer_hwnd() -> Option<HWND> {
+    OPEN_EXPLORER_HWNDS.with(|list| list.borrow().last().copied())
+}
+
+/// Posts a request to open a new tab inside an existing `ExplorerWindow`.
+pub fn open_tab_in_window(hwnd: HWND, location: Location, select_item: Option<String>) {
+    PENDING_TAB_REQUESTS.with(|map| {
+        map.borrow_mut()
+            .entry(hwnd.0 as isize)
+            .or_default()
+            .push((location, select_item));
+    });
+    // SAFETY: Asynchronous `WM_APP_OPEN_TAB` notification to valid Explorer window.
+    let _ = unsafe { PostMessageW(hwnd, WM_APP_OPEN_TAB, WPARAM(0), LPARAM(0)) };
+}
+
+enum OpCompletion {
+    Success {
+        announcement: String,
+        undo: Vec<UndoRecord>,
+    },
+    Error(String),
+}
+
+struct DropPayload {
+    paths: Vec<PathBuf>,
+    is_move: bool,
+}
+
+/// Live state owned by a single `ExplorerWindow` HWND.
+pub struct ExplorerWindow {
+    hwnd: HWND,
+    dpi: u32,
+    font: HFONT,
+    theme: ThemeState,
+    config: Rc<RefCell<AppConfig>>,
+    on_new_window: Rc<dyn Fn(Location)>,
+
+    tab_bar: TabBar,
+    address_bar: AddressBar,
+    command_bar: CommandBar,
+    tree: NavTreeView,
+    list: VirtualListView,
+    status_hwnd: HWND,
+    icons: IconCache,
+
+    tabs: TabManager,
+    store: EntryStore,
+    view: DirectoryView,
+    view_mode: ViewMode,
+    undo: UndoStack,
+
+    // Backing lists for virtual non-filesystem locations.
+    recycle_items: Vec<RecycleItem>,
+    search_hits: Vec<SearchHit>,
+    virtual_paths: Vec<PathBuf>,
+
+    // Async worker plumbing.
+    gen_counter: GenerationCounter,
+    active_gen: u64,
+    enum_tx: Sender<EnumEvent>,
+    enum_rx: Receiver<EnumEvent>,
+    watch_tx: Sender<WatchEvent>,
+    watch_rx: Receiver<WatchEvent>,
+    watcher: Option<DirectoryWatcher>,
+    search_tx: Sender<SearchEvent>,
+    search_rx: Receiver<SearchEvent>,
+    op_tx: Sender<OpCompletion>,
+    op_rx: Receiver<OpCompletion>,
+    drop_rx: Receiver<DropPayload>,
+
+    is_loading: bool,
+    suppress_search_change: bool,
+    editing_label: bool,
+}
+
+impl ExplorerWindow {
+    /// Creates and shows a native Win 11 + Classic File Explorer window.
+    pub fn create(
+        initial_location: Location,
+        select_item: Option<String>,
+        synthetic_1m: bool,
+        config: Rc<RefCell<AppConfig>>,
+        on_new_window: Rc<dyn Fn(Location)>,
+    ) -> Win32Result<HWND> {
+        init_common_controls();
+        register_window_class(EXPLORER_WINDOW_CLASS, Some(explorer_wnd_proc))?;
+
+        let theme = detect_theme();
+        init_app_dark_mode_menus(theme.dark_mode);
+
+        let cls = to_wide(EXPLORER_WINDOW_CLASS);
+        let title = to_wide(&format!("{} - rexplorer", initial_location.display_title()));
+
+        // SAFETY: Registered class name and NUL-terminated UTF-16 title.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0),
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                1180,
+                760,
+                HWND::default(),
+                HMENU::default(),
+                current_hinstance(),
+                None,
+            )
+        }?;
+
+        let dpi = window_dpi(hwnd);
+        let font = create_ui_font(dpi, 9, false);
+        apply_window_theme(hwnd, &theme, true);
+
+        let hwnd_raw = hwnd.0 as usize;
+        let icon_notify: Arc<dyn Fn(u32) + Send + Sync> = Arc::new(move |row| {
+            // SAFETY: Posts row hint back to owning UI thread.
+            let _ = unsafe {
+                PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_APP_ICON_READY,
+                    WPARAM(row as usize),
+                    LPARAM(0),
+                )
+            };
+        });
+        let mut icons = IconCache::new(icon_notify)?;
+
+        let tab_bar = TabBar::create(hwnd, &theme, font)?;
+        let address_bar = AddressBar::create(hwnd, &theme, font)?;
+        let command_bar = CommandBar::create(hwnd, &theme, font)?;
+        let mut tree = NavTreeView::create(hwnd, ID_TREE_NAV, &theme, &icons)?;
+        let list = VirtualListView::create(hwnd, ID_LIST_FILES, &theme, &icons)?;
+
+        let sb_cls = to_wide("msctls_statusbar32");
+        let sb_txt = to_wide("Ready");
+        // SAFETY: Creates standard ComCtl32 status bar child control.
+        let status_hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(sb_cls.as_ptr()),
+                PCWSTR(sb_txt.as_ptr()),
+                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0),
+                0,
+                0,
+                0,
+                0,
+                hwnd,
+                HMENU(ID_STATUS_BAR as *mut _),
+                current_hinstance(),
+                None,
+            )
+        }?;
+        apply_control_theme(status_hwnd, &theme);
+        let _ = set_accessible_name(status_hwnd, "Status bar");
+
+        // Configure virtual ListView columns (Name, Date modified, Type, Size, Attributes).
+        list.set_columns(&[
+            ("Name", scale_dpi(320, dpi), false),
+            ("Date modified", scale_dpi(140, dpi), false),
+            ("Type", scale_dpi(120, dpi), false),
+            ("Size", scale_dpi(100, dpi), true),
+            ("Attributes", scale_dpi(80, dpi), false),
+        ]);
+
+        // Populate navigation tree from config.
+        {
+            let cfg = config.borrow();
+            tree.populate_root(&cfg.quick_access, &cfg.saved_network, &mut icons);
+        }
+
+        let mut tabs = TabManager::new(initial_location.clone());
+        let (show_hidden, view_mode, default_sort) = {
+            let cfg = config.borrow();
+            (cfg.show_hidden, cfg.view_mode, cfg.sort)
+        };
+        tabs.set_default_sort(default_sort);
+        tabs.active_mut().sort = default_sort;
+        tabs.active_mut().pending_select = select_item;
+        list.set_view_mode(view_mode);
+
+        let mut view = DirectoryView::new(Arc::new(EntryStore::new()));
+        view.set_show_hidden(show_hidden);
+        view.set_sort(default_sort);
+
+        let (enum_tx, enum_rx) = unbounded();
+        let (watch_tx, watch_rx) = unbounded();
+        let (search_tx, search_rx) = unbounded();
+        let (op_tx, op_rx) = unbounded();
+        let (drop_sender, drop_rx) = unbounded();
+
+        // Register OLE Drag-and-Drop on the virtual ListView.
+        let _ = register_drop_target(
+            list.hwnd(),
+            Box::new(move |paths, is_move| {
+                if drop_sender.send(DropPayload { paths, is_move }).is_ok() {
+                    // SAFETY: Notifies owning Explorer window on UI thread.
+                    let _ = unsafe {
+                        PostMessageW(
+                            HWND(hwnd_raw as *mut _),
+                            WM_APP_DROP_FILES,
+                            WPARAM(0),
+                            LPARAM(0),
+                        )
+                    };
+                }
+            }),
+        );
+
+        let mut state = Box::new(Self {
+            hwnd,
+            dpi,
+            font,
+            theme,
+            config,
+            on_new_window,
+            tab_bar,
+            address_bar,
+            command_bar,
+            tree,
+            list,
+            status_hwnd,
+            icons,
+            tabs,
+            store: EntryStore::new(),
+            view,
+            view_mode,
+            undo: UndoStack::new(),
+            recycle_items: Vec::new(),
+            search_hits: Vec::new(),
+            virtual_paths: Vec::new(),
+            gen_counter: GenerationCounter::new(),
+            active_gen: 0,
+            enum_tx,
+            enum_rx,
+            watch_tx,
+            watch_rx,
+            watcher: None,
+            search_tx,
+            search_rx,
+            op_tx,
+            op_rx,
+            drop_rx,
+            is_loading: false,
+            suppress_search_change: false,
+            editing_label: false,
+        });
+
+        state.layout_children();
+        state
+            .tab_bar
+            .sync(state.tabs.tabs(), state.tabs.active_index());
+
+        if synthetic_1m {
+            state.load_synthetic_1m();
+        } else {
+            state.load_active_tab();
+        }
+
+        let ptr = Box::into_raw(state);
+        // SAFETY: Stores owned `ExplorerWindow` pointer in `GWLP_USERDATA`; reclaimed in `WM_NCDESTROY`.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+            let _ = UpdateWindow(hwnd);
+        }
+
+        OPEN_EXPLORER_HWNDS.with(|list| list.borrow_mut().push(hwnd));
+        Ok(hwnd)
+    }
+
+    fn post_wake(&self, msg: u32) -> Arc<dyn Fn() + Send + Sync> {
+        let raw = self.hwnd.0 as usize;
+        Arc::new(move || {
+            // SAFETY: Asynchronous `PostMessageW` to owning window thread.
+            let _ = unsafe { PostMessageW(HWND(raw as *mut _), msg, WPARAM(0), LPARAM(0)) };
+        })
+    }
+
+    fn layout_children(&self) {
+        let mut rc = RECT::default();
+        // SAFETY: Queries client dimensions of our own valid HWND.
+        if unsafe { GetClientRect(self.hwnd, &mut rc) }.is_err() {
+            return;
+        }
+        let w = (rc.right - rc.left).max(200);
+        let h = (rc.bottom - rc.top).max(200);
+        let pad = scale_dpi(6, self.dpi);
+        let row_h = scale_dpi(28, self.dpi);
+        let sb_h = scale_dpi(24, self.dpi);
+
+        let mut y = pad;
+        self.tab_bar.layout(pad, y, w - pad * 2, row_h);
+        y += row_h + pad;
+        self.address_bar.layout(pad, y, w - pad * 2, row_h);
+        y += row_h + pad;
+        self.command_bar
+            .layout(pad, y, w - pad * 2, row_h, self.dpi);
+        y += row_h + pad;
+
+        let body_h = (h - y - sb_h - pad).max(60);
+        let nav_w = scale_dpi(230, self.dpi).min(w / 3);
+        let list_x = pad + nav_w + pad;
+        let list_w = (w - list_x - pad).max(120);
+
+        // SAFETY: Resizes owned child controls within client bounds.
+        unsafe {
+            let _ = MoveWindow(self.tree.hwnd(), pad, y, nav_w, body_h, true);
+            let _ = MoveWindow(self.list.hwnd(), list_x, y, list_w, body_h, true);
+            let _ = MoveWindow(self.status_hwnd, 0, h - sb_h, w, sb_h, true);
+        }
+    }
+
+    fn update_title_and_chrome(&self) {
+        let loc = &self.tabs.active().location;
+        let title = to_wide(&format!("{} - rexplorer", loc.display_title()));
+        // SAFETY: Valid window handle and NUL-terminated UTF-16 title.
+        let _ = unsafe { SetWindowTextW(self.hwnd, PCWSTR(title.as_ptr())) };
+        self.address_bar.set_address_text(&loc.address_text());
+        self.tab_bar
+            .sync(self.tabs.tabs(), self.tabs.active_index());
+    }
+
+    fn set_status_text(&self, text: &str) {
+        let wide = to_wide(text);
+        // SAFETY: Updates status bar part 0 text synchronously.
+        unsafe {
+            let _ = SendMessageW(
+                self.status_hwnd,
+                SB_SETTEXTW,
+                WPARAM(0),
+                LPARAM(wide.as_ptr() as isize),
+            );
+        }
+    }
+
+    fn update_status_summary(&self) {
+        let count = self.view.visible_len();
+        let selected = self.list.selected_rows().len();
+        let text = if self.is_loading {
+            format!("Loading... {count} items")
+        } else if count == 0 {
+            "Empty folder (0 items)".to_string()
+        } else if selected > 0 {
+            format!("{count} items | {selected} selected")
+        } else {
+            format!("{count} items")
+        };
+        self.set_status_text(&text);
+    }
+
+    fn load_synthetic_1m(&mut self) {
+        self.watcher = None;
+        self.active_gen = self.gen_counter.next();
+        self.is_loading = false;
+        self.recycle_items.clear();
+        self.search_hits.clear();
+        self.virtual_paths.clear();
+
+        let mut store = EntryStore::with_capacity(1_000_000);
+        let mut name_buf = String::with_capacity(24);
+        for i in 0..1_000_000u32 {
+            use std::fmt::Write;
+            name_buf.clear();
+            let _ = write!(&mut name_buf, "file_{i:06}.txt");
+            let _ = store.try_push(
+                &name_buf,
+                u64::from(i) * 16,
+                133_500_000_000_000_000,
+                133_500_000_000_000_000,
+                0x20,
+            );
+        }
+        self.store = store;
+        self.view.set_store(Arc::new(self.store.clone()));
+        self.list.set_item_count(self.view.visible_len());
+        self.list.set_focus_and_select(0, true);
+        self.update_title_and_chrome();
+        self.update_status_summary();
+        UiaAnnouncer::announce(
+            self.hwnd,
+            &format!("Synthetic folder, {} items", self.view.visible_len()),
+        );
+    }
+
+    fn load_active_tab(&mut self) {
+        self.watcher = None;
+        self.recycle_items.clear();
+        self.search_hits.clear();
+        self.virtual_paths.clear();
+        self.suppress_search_change = true;
+        self.address_bar.clear_search();
+        self.suppress_search_change = false;
+        self.view.set_filter(FilterQuery::default());
+        self.view.set_sort(self.tabs.active().sort);
+
+        let location = self.tabs.active().location.clone();
+        self.update_title_and_chrome();
+
+        match location {
+            Location::Path(dir) => {
+                let gen = self.gen_counter.next();
+                self.active_gen = gen;
+                self.is_loading = true;
+                self.store = EntryStore::new();
+                self.view.set_store(Arc::new(EntryStore::new()));
+                self.list.set_item_count(0);
+                self.update_status_summary();
+
+                spawn_directory_enum(
+                    dir.clone(),
+                    gen,
+                    self.gen_counter.clone(),
+                    self.enum_tx.clone(),
+                    Some(self.post_wake(WM_APP_ENUM_BATCH)),
+                );
+
+                self.watcher = DirectoryWatcher::start(
+                    dir,
+                    150,
+                    self.watch_tx.clone(),
+                    Some(self.post_wake(WM_APP_WATCH_EVENT)),
+                )
+                .ok();
+            }
+            Location::ThisPc => {
+                self.active_gen = self.gen_counter.next();
+                self.is_loading = false;
+                let drives = enumerate_drives();
+                let mut store = EntryStore::new();
+                for d in drives {
+                    let label = if d.label.is_empty() {
+                        format!(
+                            "Local Disk ({})",
+                            d.root.to_string_lossy().trim_end_matches('\\')
+                        )
+                    } else {
+                        format!(
+                            "{} ({})",
+                            d.label,
+                            d.root.to_string_lossy().trim_end_matches('\\')
+                        )
+                    };
+                    let _ = store.try_push(&label, d.free_bytes, 0, 0, FILE_ATTRIBUTE_DIRECTORY);
+                    self.virtual_paths.push(d.root);
+                }
+                self.finish_sync_store(store, "This PC");
+            }
+            Location::QuickAccess => {
+                self.active_gen = self.gen_counter.next();
+                self.is_loading = false;
+                let mut paths = self.config.borrow().quick_access.clone();
+                if paths.is_empty() {
+                    if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+                        for name in ["Desktop", "Documents", "Downloads", "Pictures"] {
+                            let p = home.join(name);
+                            if p.exists() {
+                                paths.push(p);
+                            }
+                        }
+                    }
+                }
+                let mut store = EntryStore::new();
+                for p in paths {
+                    let label = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| p.to_string_lossy().into_owned());
+                    let _ = store.try_push(&label, 0, 0, 0, FILE_ATTRIBUTE_DIRECTORY);
+                    self.virtual_paths.push(p);
+                }
+                self.finish_sync_store(store, "Quick Access");
+            }
+            Location::RecycleBin => {
+                self.active_gen = self.gen_counter.next();
+                self.is_loading = false;
+                let mut all_items = Vec::new();
+                for d in enumerate_drives() {
+                    let rb_root = d.root.join("$Recycle.Bin");
+                    if let Ok(rd) = std::fs::read_dir(&rb_root) {
+                        for sid_dir in rd.filter_map(Result::ok) {
+                            if sid_dir.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                                all_items.extend(enumerate_recycle_bin_dir(&sid_dir.path()));
+                            }
+                        }
+                    }
+                }
+                let mut store = EntryStore::new();
+                for item in &all_items {
+                    let label = format!(
+                        "{} (from {})",
+                        item.original_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        item.original_path
+                            .parent()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default()
+                    );
+                    let _ = store.try_push(&label, item.file_size, item.deleted_ft, 0, 0);
+                }
+                self.recycle_items = all_items;
+                self.finish_sync_store(store, "Recycle Bin");
+            }
+            Location::Network => {
+                self.active_gen = self.gen_counter.next();
+                self.is_loading = false;
+                let mut store = EntryStore::new();
+                for (local, remote) in enumerate_mapped_network_drives() {
+                    let label = if local.is_empty() {
+                        remote.clone()
+                    } else {
+                        format!("{local} ({remote})")
+                    };
+                    let _ = store.try_push(&label, 0, 0, 0, FILE_ATTRIBUTE_DIRECTORY);
+                    self.virtual_paths.push(PathBuf::from(remote));
+                }
+                for unc in &self.config.borrow().saved_network {
+                    let _ = store.try_push(unc, 0, 0, 0, FILE_ATTRIBUTE_DIRECTORY);
+                    self.virtual_paths.push(PathBuf::from(unc));
+                }
+                self.finish_sync_store(store, "Network");
+            }
+            Location::Search { root, query } => {
+                let gen = self.gen_counter.next();
+                self.active_gen = gen;
+                self.is_loading = true;
+                self.store = EntryStore::new();
+                self.view.set_store(Arc::new(EntryStore::new()));
+                self.list.set_item_count(0);
+                self.update_status_summary();
+
+                let fq = FilterQuery::parse(&query);
+                let show_hidden = self.config.borrow().show_hidden;
+                spawn_recursive_search(
+                    root,
+                    fq,
+                    show_hidden,
+                    gen,
+                    self.gen_counter.clone(),
+                    self.search_tx.clone(),
+                    Some(self.post_wake(WM_APP_SEARCH_BATCH)),
+                );
+            }
+        }
+    }
+
+    fn finish_sync_store(&mut self, store: EntryStore, label: &str) {
+        self.store = store;
+        self.view.set_store(Arc::new(self.store.clone()));
+        let count = self.view.visible_len();
+        self.list.set_item_count(count);
+        if count > 0 {
+            self.list.set_focus_and_select(0, true);
+        }
+        self.update_status_summary();
+        let msg = if count == 0 {
+            format!("{label}, Empty folder")
+        } else {
+            format!("{label}, {count} items")
+        };
+        UiaAnnouncer::announce(self.hwnd, &msg);
+    }
+
+    fn drain_enum_events(&mut self) {
+        let mut changed = false;
+        let mut finished = false;
+        let mut err_msg: Option<String> = None;
+
+        while let Ok(ev) = self.enum_rx.try_recv() {
+            match ev {
+                EnumEvent::Batch { gen, entries } if gen == self.active_gen => {
+                    for e in entries {
+                        let _ = self.store.try_push(
+                            &e.name,
+                            e.size,
+                            e.modified_ft,
+                            e.created_ft,
+                            e.attributes,
+                        );
+                    }
+                    changed = true;
+                }
+                EnumEvent::Finished { gen, .. } if gen == self.active_gen => {
+                    self.is_loading = false;
+                    finished = true;
+                }
+                EnumEvent::Error { gen, message } if gen == self.active_gen => {
+                    self.is_loading = false;
+                    err_msg = Some(message);
+                }
+                _ => {}
+            }
+        }
+
+        if changed || finished {
+            self.view.set_store(Arc::new(self.store.clone()));
+            let count = self.view.visible_len();
+            self.list.set_item_count(count);
+            if finished {
+                let target_row = self
+                    .tabs
+                    .active_mut()
+                    .pending_select
+                    .take()
+                    .and_then(|name| self.view.row_of_name(&name))
+                    .unwrap_or(0);
+                if count > 0 {
+                    self.list
+                        .set_focus_and_select(target_row.min(count - 1), true);
+                }
+                let folder_name = self.tabs.active().location.display_title();
+                let ann = if count == 0 {
+                    format!("{folder_name}, Empty folder")
+                } else {
+                    format!("{folder_name}, {count} items")
+                };
+                UiaAnnouncer::announce(self.hwnd, &ann);
+            }
+            self.update_status_summary();
+            // SAFETY: Repaints updated virtual list rows cleanly.
+            unsafe {
+                let _ = InvalidateRect(self.list.hwnd(), None, false);
+            }
+        }
+        if let Some(msg) = err_msg {
+            self.set_status_text(&format!("Error: {msg}"));
+            UiaAnnouncer::announce(self.hwnd, &format!("Cannot open folder: {msg}"));
+        }
+    }
+
+    fn drain_search_events(&mut self) {
+        let mut changed = false;
+        let mut finished = false;
+        while let Ok(ev) = self.search_rx.try_recv() {
+            match ev {
+                SearchEvent::Hits { gen, hits } if gen == self.active_gen => {
+                    for h in hits {
+                        let _ = self.store.try_push(
+                            &h.rel_path,
+                            h.size,
+                            h.modified_ft,
+                            0,
+                            h.attributes,
+                        );
+                        self.search_hits.push(h);
+                    }
+                    changed = true;
+                }
+                SearchEvent::Finished { gen, .. } if gen == self.active_gen => {
+                    self.is_loading = false;
+                    finished = true;
+                }
+                _ => {}
+            }
+        }
+        if changed || finished {
+            self.view.set_store(Arc::new(self.store.clone()));
+            let count = self.view.visible_len();
+            self.list.set_item_count(count);
+            self.update_status_summary();
+            if finished {
+                UiaAnnouncer::announce(self.hwnd, &format!("Search finished, {count} results"));
+            }
+            // SAFETY: Repaints updated search results.
+            unsafe {
+                let _ = InvalidateRect(self.list.hwnd(), None, false);
+            }
+        }
+    }
+
+    fn drain_watch_events(&mut self) {
+        let mut needs_refresh = false;
+        while self.watch_rx.try_recv().is_ok() {
+            needs_refresh = true;
+        }
+        if needs_refresh
+            && matches!(self.tabs.active().location, Location::Path(_))
+            && !self.editing_label
+        {
+            let focused_name = self
+                .list
+                .focused_row()
+                .and_then(|r| self.view.visible_entry(r))
+                .map(|e| e.name.to_string());
+            self.tabs.active_mut().pending_select = focused_name;
+            self.load_active_tab();
+        }
+    }
+
+    fn drain_op_completions(&mut self) {
+        let mut any = false;
+        while let Ok(done) = self.op_rx.try_recv() {
+            any = true;
+            match done {
+                OpCompletion::Success { announcement, undo } => {
+                    for rec in undo {
+                        self.undo.push(rec);
+                    }
+                    UiaAnnouncer::announce(self.hwnd, &announcement);
+                    self.set_status_text(&announcement);
+                }
+                OpCompletion::Error(err) => {
+                    let msg = format!("Operation failed: {err}");
+                    UiaAnnouncer::announce(self.hwnd, &msg);
+                    self.set_status_text(&msg);
+                }
+            }
+        }
+        if any {
+            self.load_active_tab();
+        }
+    }
+
+    fn drain_drop_payloads(&mut self) {
+        while let Ok(drop) = self.drop_rx.try_recv() {
+            if let Location::Path(dest) = self.tabs.active().location.clone() {
+                self.spawn_file_op(drop.paths, dest, drop.is_move);
+            }
+        }
+    }
+
+    fn drain_pending_tabs(&mut self) {
+        let reqs = PENDING_TAB_REQUESTS
+            .with(|m| m.borrow_mut().remove(&(self.hwnd.0 as isize)))
+            .unwrap_or_default();
+        for (loc, select) in reqs {
+            self.tabs.new_tab(loc);
+            self.tabs.active_mut().pending_select = select;
+            self.load_active_tab();
+        }
+    }
+
+    fn current_dir(&self) -> Option<PathBuf> {
+        match &self.tabs.active().location {
+            Location::Path(p) => Some(p.clone()),
+            _ => None,
+        }
+    }
+
+    fn selected_full_paths(&self) -> Vec<PathBuf> {
+        let rows = self.list.selected_rows();
+        match &self.tabs.active().location {
+            Location::Path(dir) => rows
+                .into_iter()
+                .filter_map(|r| self.view.visible_entry(r).map(|e| dir.join(e.name)))
+                .collect(),
+            Location::Search { .. } => rows
+                .into_iter()
+                .filter_map(|r| {
+                    self.view
+                        .entry_index_at_row(r)
+                        .and_then(|idx| self.search_hits.get(idx as usize))
+                        .map(|h| h.full_path.clone())
+                })
+                .collect(),
+            Location::ThisPc | Location::QuickAccess | Location::Network => rows
+                .into_iter()
+                .filter_map(|r| {
+                    self.view
+                        .entry_index_at_row(r)
+                        .and_then(|idx| self.virtual_paths.get(idx as usize))
+                        .cloned()
+                })
+                .collect(),
+            Location::RecycleBin => Vec::new(),
+        }
+    }
+
+    fn selected_names(&self) -> Vec<String> {
+        self.list
+            .selected_rows()
+            .into_iter()
+            .filter_map(|r| self.view.visible_entry(r).map(|e| e.name.to_string()))
+            .collect()
+    }
+
+    fn navigate_to(&mut self, loc: Location) {
+        self.tabs.navigate(loc);
+        self.load_active_tab();
+    }
+
+    fn navigate_from_address_bar(&mut self) {
+        let raw = self.address_bar.address_text();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let target = match lower.as_str() {
+            "this pc" | "computer" => Location::ThisPc,
+            "quick access" => Location::QuickAccess,
+            "recycle bin" => Location::RecycleBin,
+            "network" => Location::Network,
+            _ => {
+                let expanded = expand_env_vars(trimmed);
+                let path = PathBuf::from(&expanded);
+                if expanded.starts_with(r"\\") && !path.exists() {
+                    let _ = connect_network_share_interactive(self.hwnd, &expanded);
+                }
+                Location::Path(path)
+            }
+        };
+        self.navigate_to(target);
+        // SAFETY: Returns keyboard focus to the file list after navigating.
+        let _ = unsafe { SetFocus(self.list.hwnd()) };
+    }
+
+    fn on_search_text_changed(&mut self) {
+        if self.suppress_search_change {
+            return;
+        }
+        let query_text = self.address_bar.search_text();
+        self.view.set_filter(FilterQuery::parse(&query_text));
+        let count = self.view.visible_len();
+        self.list.set_item_count(count);
+        if count > 0 {
+            self.list.set_focus_and_select(0, false);
+        }
+        self.update_status_summary();
+        // SAFETY: Repaints filtered virtual list rows.
+        unsafe {
+            let _ = InvalidateRect(self.list.hwnd(), None, false);
+        }
+        UiaAnnouncer::announce(self.hwnd, &format!("{count} matching items"));
+    }
+
+    fn start_recursive_search(&mut self) {
+        let query = self.address_bar.search_text().trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let root = self.current_dir().unwrap_or_else(|| PathBuf::from(r"C:\"));
+        self.navigate_to(Location::Search { root, query });
+    }
+
+    fn activate_focused_item(&mut self) {
+        let Some(row) = self
+            .list
+            .focused_row()
+            .or_else(|| self.list.selected_rows().into_iter().next())
+        else {
+            return;
+        };
+
+        match self.tabs.active().location.clone() {
+            Location::Path(dir) => {
+                let Some(entry) = self.view.visible_entry(row) else {
+                    return;
+                };
+                let full = dir.join(entry.name);
+                if entry.meta.is_dir() {
+                    self.navigate_to(Location::Path(full));
+                } else {
+                    let _ = shell_execute(self.hwnd, &full, None, None);
+                }
+            }
+            Location::ThisPc | Location::QuickAccess | Location::Network => {
+                if let Some(idx) = self.view.entry_index_at_row(row) {
+                    if let Some(path) = self.virtual_paths.get(idx as usize).cloned() {
+                        self.navigate_to(Location::Path(path));
+                    }
+                }
+            }
+            Location::Search { .. } => {
+                if let Some(idx) = self.view.entry_index_at_row(row) {
+                    if let Some(hit) = self.search_hits.get(idx as usize).cloned() {
+                        if (hit.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                            self.navigate_to(Location::Path(hit.full_path));
+                        } else {
+                            let _ = shell_execute(self.hwnd, &hit.full_path, None, None);
+                        }
+                    }
+                }
+            }
+            Location::RecycleBin => {
+                self.restore_selected_recycled();
+            }
+        }
+    }
+
+    fn spawn_file_op(&self, sources: Vec<PathBuf>, dest: PathBuf, is_move: bool) {
+        let owner_raw = self.hwnd.0 as isize;
+        let tx = self.op_tx.clone();
+        let wake = self.post_wake(WM_APP_OP_DONE);
+        let count = sources.len();
+        let _ = thread::Builder::new()
+            .name("rexplorer-fileop".to_string())
+            .spawn(move || {
+                let backend = WindowsShellOpBackend::new(HWND(owner_raw as *mut _));
+                let res = if is_move {
+                    backend.move_items(&sources, &dest)
+                } else {
+                    backend.copy(&sources, &dest)
+                };
+                let msg = match res {
+                    Ok(rec) => OpCompletion::Success {
+                        announcement: if is_move {
+                            format!("Moved {count} item(s)")
+                        } else {
+                            format!("Copied {count} item(s)")
+                        },
+                        undo: vec![rec],
+                    },
+                    Err(e) => OpCompletion::Error(e.to_string()),
+                };
+                let _ = tx.send(msg);
+                wake();
+            });
+    }
+
+    fn do_copy_or_cut(&self, effect: DropEffect) {
+        let paths = self.selected_full_paths();
+        if paths.is_empty() {
+            return;
+        }
+        if clipboard_copy_files(self.hwnd, &paths, effect).is_ok() {
+            let verb = if effect == DropEffect::Move {
+                "Cut"
+            } else {
+                "Copied"
+            };
+            UiaAnnouncer::announce(
+                self.hwnd,
+                &format!("{verb} {} item(s) to clipboard", paths.len()),
+            );
+        }
+    }
+
+    fn do_paste(&self) {
+        let Some(dest) = self.current_dir() else {
+            return;
+        };
+        if let Ok(Some((paths, effect))) = clipboard_read_files(self.hwnd) {
+            self.spawn_file_op(paths, dest, effect == DropEffect::Move);
+        }
+    }
+
+    fn do_delete(&self, permanent: bool) {
+        let paths = self.selected_full_paths();
+        if paths.is_empty() {
+            return;
+        }
+        if permanent
+            && !confirm_destructive_action(
+                self.hwnd,
+                "Permanent Delete",
+                &format!(
+                    "Permanently delete {} selected item(s)? This cannot be undone.",
+                    paths.len()
+                ),
+            )
+        {
+            return;
+        }
+        let owner_raw = self.hwnd.0 as isize;
+        let tx = self.op_tx.clone();
+        let wake = self.post_wake(WM_APP_OP_DONE);
+        let count = paths.len();
+        let _ = thread::Builder::new()
+            .name("rexplorer-delete".to_string())
+            .spawn(move || {
+                let backend = WindowsShellOpBackend::new(HWND(owner_raw as *mut _));
+                let msg = if permanent {
+                    match backend.delete_permanent(&paths) {
+                        Ok(()) => OpCompletion::Success {
+                            announcement: format!("Permanently deleted {count} item(s)"),
+                            undo: Vec::new(),
+                        },
+                        Err(e) => OpCompletion::Error(e.to_string()),
+                    }
+                } else {
+                    match backend.delete_to_recycle(&paths) {
+                        Ok(recs) => OpCompletion::Success {
+                            announcement: format!("Moved {count} item(s) to Recycle Bin"),
+                            undo: recs,
+                        },
+                        Err(e) => OpCompletion::Error(e.to_string()),
+                    }
+                };
+                let _ = tx.send(msg);
+                wake();
+            });
+    }
+
+    fn do_create_folder(&mut self) {
+        let Some(dir) = self.current_dir() else {
+            return;
+        };
+        let mut candidate = dir.join("New folder");
+        let mut n = 2u32;
+        while candidate.exists() {
+            candidate = dir.join(format!("New folder ({n})"));
+            n += 1;
+        }
+        let backend = WindowsShellOpBackend::new(self.hwnd);
+        if let Ok(rec) = backend.create_dir(&candidate) {
+            self.undo.push(rec);
+            if let Some(name) = candidate
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+            {
+                self.tabs.active_mut().pending_select = Some(name);
+            }
+            UiaAnnouncer::announce(self.hwnd, "Created new folder");
+            self.load_active_tab();
+        }
+    }
+
+    fn do_create_file(&mut self) {
+        let Some(dir) = self.current_dir() else {
+            return;
+        };
+        let mut candidate = dir.join("New Text Document.txt");
+        let mut n = 2u32;
+        while candidate.exists() {
+            candidate = dir.join(format!("New Text Document ({n}).txt"));
+            n += 1;
+        }
+        let backend = WindowsShellOpBackend::new(self.hwnd);
+        if let Ok(rec) = backend.create_file(&candidate) {
+            self.undo.push(rec);
+            if let Some(name) = candidate
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+            {
+                self.tabs.active_mut().pending_select = Some(name);
+            }
+            UiaAnnouncer::announce(self.hwnd, "Created new text file");
+            self.load_active_tab();
+        }
+    }
+
+    fn do_undo(&mut self) {
+        let backend = WindowsShellOpBackend::new(self.hwnd);
+        match self.undo.undo(&backend) {
+            Ok(()) => {
+                UiaAnnouncer::announce(self.hwnd, "Undid last file operation");
+                self.load_active_tab();
+            }
+            Err(e) => self.set_status_text(&format!("Undo failed: {e}")),
+        }
+    }
+
+    fn do_redo(&mut self) {
+        let backend = WindowsShellOpBackend::new(self.hwnd);
+        match self.undo.redo(&backend) {
+            Ok(()) => {
+                UiaAnnouncer::announce(self.hwnd, "Redid file operation");
+                self.load_active_tab();
+            }
+            Err(e) => self.set_status_text(&format!("Redo failed: {e}")),
+        }
+    }
+
+    fn do_zip_selected(&self) {
+        let Some(dir) = self.current_dir() else {
+            return;
+        };
+        let paths = self.selected_full_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let stem = paths[0]
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "archive".to_string());
+        let dest = dir.join(format!("{stem}.zip"));
+        let tx = self.op_tx.clone();
+        let wake = self.post_wake(WM_APP_OP_DONE);
+        let _ = thread::Builder::new()
+            .name("rexplorer-zip".to_string())
+            .spawn(move || {
+                let cancel = AtomicBool::new(false);
+                let res = compress_to_zip(&paths, &dest, &cancel, &mut |_, _| {});
+                let msg = match res {
+                    Ok(n) => OpCompletion::Success {
+                        announcement: format!("Compressed {n} file(s) to {}", dest.display()),
+                        undo: Vec::new(),
+                    },
+                    Err(e) => OpCompletion::Error(e.to_string()),
+                };
+                let _ = tx.send(msg);
+                wake();
+            });
+    }
+
+    fn do_unzip_selected(&self) {
+        let paths = self.selected_full_paths();
+        let Some(zip_path) = paths.into_iter().find(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+        }) else {
+            return;
+        };
+        let Some(dest_dir) = pick_folder_dialog(self.hwnd, "Extract ZIP archive to folder") else {
+            return;
+        };
+        let tx = self.op_tx.clone();
+        let wake = self.post_wake(WM_APP_OP_DONE);
+        let _ = thread::Builder::new()
+            .name("rexplorer-unzip".to_string())
+            .spawn(move || {
+                let cancel = AtomicBool::new(false);
+                let res = extract_zip(&zip_path, &dest_dir, &cancel, &mut |_, _| {});
+                let msg = match res {
+                    Ok(n) => OpCompletion::Success {
+                        announcement: format!("Extracted {n} file(s) to {}", dest_dir.display()),
+                        undo: Vec::new(),
+                    },
+                    Err(e) => OpCompletion::Error(e.to_string()),
+                };
+                let _ = tx.send(msg);
+                wake();
+            });
+    }
+
+    fn restore_selected_recycled(&mut self) {
+        if self.tabs.active().location != Location::RecycleBin {
+            return;
+        }
+        let rows = self.list.selected_rows();
+        let backend = WindowsShellOpBackend::new(self.hwnd);
+        let mut restored = 0usize;
+        for r in rows {
+            if let Some(idx) = self.view.entry_index_at_row(r) {
+                if let Some(item) = self.recycle_items.get(idx as usize) {
+                    if backend
+                        .restore_recycled(&item.recycle_data_path, &item.original_path)
+                        .is_ok()
+                    {
+                        let _ = std::fs::remove_file(&item.recycle_meta_path);
+                        restored += 1;
+                    }
+                }
+            }
+        }
+        if restored > 0 {
+            UiaAnnouncer::announce(
+                self.hwnd,
+                &format!("Restored {restored} item(s) from Recycle Bin"),
+            );
+            self.load_active_tab();
+        }
+    }
+
+    fn do_copy_paths_as_text(&self) {
+        let paths = self.selected_full_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let joined = paths
+            .iter()
+            .map(|p| format!("\"{}\"", p.display()))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        if clipboard_copy_text(self.hwnd, &joined).is_ok() {
+            UiaAnnouncer::announce(
+                self.hwnd,
+                &format!("Copied {} path(s) to clipboard", paths.len()),
+            );
+        }
+    }
+
+    fn show_context_menu_at(&mut self, pt: POINT) {
+        let Some(dir) = self.current_dir() else {
+            return;
+        };
+        let names = self.selected_names();
+        let mut custom = Vec::new();
+        if names.len() == 1 && dir.join(&names[0]).is_dir() {
+            custom.push(CustomMenuAction {
+                id: CUSTOM_OPEN_NEW_TAB,
+                label: "Open in new tab".to_string(),
+            });
+        }
+        if !names.is_empty() {
+            custom.push(CustomMenuAction {
+                id: CUSTOM_COPY_FULL_PATH,
+                label: "Copy as path".to_string(),
+            });
+        }
+
+        if let Ok(result) = show_classic_context_menu(self.hwnd, &dir, &names, pt, &custom) {
+            match result {
+                ContextMenuResult::None | ContextMenuResult::ShellInvoked => {}
+                ContextMenuResult::Custom(CUSTOM_OPEN_NEW_TAB) => {
+                    if let Some(first) = names.first() {
+                        self.tabs.new_tab(Location::Path(dir.join(first)));
+                        self.load_active_tab();
+                    }
+                }
+                ContextMenuResult::Custom(CUSTOM_COPY_FULL_PATH) => {
+                    self.do_copy_paths_as_text();
+                }
+                ContextMenuResult::Custom(_) => {}
+                ContextMenuResult::InterceptedVerb(verb) => match verb.as_str() {
+                    "open" => self.activate_focused_item(),
+                    "delete" => self.do_delete(false),
+                    "rename" => {
+                        if let Some(row) = self.list.focused_row() {
+                            self.list.begin_inline_rename_stem(row);
+                        }
+                    }
+                    "cut" => self.do_copy_or_cut(DropEffect::Move),
+                    "copy" => self.do_copy_or_cut(DropEffect::Copy),
+                    "paste" => self.do_paste(),
+                    "properties" => {
+                        if let Some(first) = self.selected_full_paths().first() {
+                            let _ = show_properties_dialog(self.hwnd, first);
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    fn show_sort_menu(&mut self) {
+        let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
+            return;
+        };
+        let cur = self.tabs.active().sort;
+        let cols = [
+            (1usize, "Name", SortColumn::Name),
+            (2, "Date modified", SortColumn::Modified),
+            (3, "Type", SortColumn::Type),
+            (4, "Size", SortColumn::Size),
+        ];
+        for (id, label, col) in cols {
+            let wide = to_wide(label);
+            let flag = if cur.column == col {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING | MF_UNCHECKED
+            };
+            // SAFETY: Appends menu item to owned popup menu.
+            let _ = unsafe { AppendMenuW(hmenu, flag, id, PCWSTR(wide.as_ptr())) };
+        }
+        // SAFETY: Appends separator and direction toggle to owned popup menu.
+        unsafe {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            let asc_w = to_wide("Ascending");
+            let desc_w = to_wide("Descending");
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING
+                    | if cur.direction == SortDirection::Ascending {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    },
+                10,
+                PCWSTR(asc_w.as_ptr()),
+            );
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING
+                    | if cur.direction == SortDirection::Descending {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    },
+                11,
+                PCWSTR(desc_w.as_ptr()),
+            );
+        }
+
+        let mut pt = POINT::default();
+        // SAFETY: Queries cursor screen coordinates and shows modal popup menu.
+        let cmd = unsafe {
+            let _ = GetCursorPos(&mut pt);
+            let sel = TrackPopupMenuEx(
+                hmenu,
+                (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+                pt.x,
+                pt.y,
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(hmenu);
+            sel.0 as usize
+        };
+
+        let mut next = cur;
+        match cmd {
+            1 => next.column = SortColumn::Name,
+            2 => next.column = SortColumn::Modified,
+            3 => next.column = SortColumn::Type,
+            4 => next.column = SortColumn::Size,
+            10 => next.direction = SortDirection::Ascending,
+            11 => next.direction = SortDirection::Descending,
+            _ => return,
+        }
+        self.apply_sort(next);
+    }
+
+    fn show_view_menu(&mut self) {
+        let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
+            return;
+        };
+        let items = [
+            (1usize, "Details", self.view_mode == ViewMode::Details),
+            (2, "List", self.view_mode == ViewMode::List),
+            (3, "Small Icons", self.view_mode == ViewMode::SmallIcons),
+            (4, "Large Icons", self.view_mode == ViewMode::LargeIcons),
+        ];
+        for (id, label, checked) in items {
+            let wide = to_wide(label);
+            let flag = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+            // SAFETY: Appends menu item to owned popup menu.
+            let _ = unsafe { AppendMenuW(hmenu, flag, id, PCWSTR(wide.as_ptr())) };
+        }
+        let show_hidden = self.config.borrow().show_hidden;
+        // SAFETY: Appends separator and Hidden files toggle.
+        unsafe {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            let h_w = to_wide("Show hidden files (Ctrl+H)");
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING
+                    | if show_hidden {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    },
+                10,
+                PCWSTR(h_w.as_ptr()),
+            );
+        }
+
+        let mut pt = POINT::default();
+        // SAFETY: Shows modal popup menu and destroys handle.
+        let cmd = unsafe {
+            let _ = GetCursorPos(&mut pt);
+            let sel = TrackPopupMenuEx(
+                hmenu,
+                (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+                pt.x,
+                pt.y,
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(hmenu);
+            sel.0 as usize
+        };
+
+        match cmd {
+            1 => self.set_view_mode(ViewMode::Details, "Details view"),
+            2 => self.set_view_mode(ViewMode::List, "List view"),
+            3 => self.set_view_mode(ViewMode::SmallIcons, "Small icons view"),
+            4 => self.set_view_mode(ViewMode::LargeIcons, "Large icons view"),
+            10 => self.toggle_hidden_files(),
+            _ => {}
+        }
+    }
+
+    fn set_view_mode(&mut self, mode: ViewMode, label: &str) {
+        self.view_mode = mode;
+        self.list.set_view_mode(mode);
+        self.config.borrow_mut().view_mode = mode;
+        let _ = self.config.borrow().save(&AppConfig::default_config_path());
+        UiaAnnouncer::announce(self.hwnd, label);
+    }
+
+    fn toggle_hidden_files(&mut self) {
+        let next = !self.config.borrow().show_hidden;
+        self.config.borrow_mut().show_hidden = next;
+        let _ = self.config.borrow().save(&AppConfig::default_config_path());
+        self.view.set_show_hidden(next);
+        self.list.set_item_count(self.view.visible_len());
+        self.update_status_summary();
+        // SAFETY: Repaints ListView with updated visibility.
+        unsafe {
+            let _ = InvalidateRect(self.list.hwnd(), None, false);
+        }
+        UiaAnnouncer::announce(
+            self.hwnd,
+            if next {
+                "Showing hidden files"
+            } else {
+                "Hiding hidden files"
+            },
+        );
+    }
+
+    fn apply_sort(&mut self, spec: SortSpec) {
+        self.tabs.active_mut().sort = spec;
+        self.view.set_sort(spec);
+        self.list.set_item_count(self.view.visible_len());
+        // SAFETY: Repaints re-sorted ListView rows.
+        unsafe {
+            let _ = InvalidateRect(self.list.hwnd(), None, false);
+        }
+        let col_name = match spec.column {
+            SortColumn::Name => "Name",
+            SortColumn::Modified => "Date modified",
+            SortColumn::Type => "Type",
+            SortColumn::Size => "Size",
+            SortColumn::Attributes => "Attributes",
+        };
+        let dir_name = if spec.direction == SortDirection::Ascending {
+            "ascending"
+        } else {
+            "descending"
+        };
+        UiaAnnouncer::announce(self.hwnd, &format!("Sorted by {col_name}, {dir_name}"));
+    }
+
+    fn cycle_pane(&self, backwards: bool) {
+        let panes = [
+            self.tab_bar.hwnd(),
+            self.address_bar.address_hwnd(),
+            self.address_bar.search_hwnd(),
+            self.tree.hwnd(),
+            self.list.hwnd(),
+            self.status_hwnd,
+        ];
+        // SAFETY: Read-only focus query.
+        let focused = unsafe { GetFocus() };
+        let cur = panes.iter().position(|&h| h == focused).unwrap_or(4);
+        let next = if backwards {
+            if cur == 0 {
+                panes.len() - 1
+            } else {
+                cur - 1
+            }
+        } else {
+            (cur + 1) % panes.len()
+        };
+        // SAFETY: Moves keyboard focus to target accessible pane.
+        let _ = unsafe { SetFocus(panes[next]) };
+    }
+
+    fn handle_key_shortcut(&mut self, vk: u16) -> bool {
+        // SAFETY: Read-only modifier key state queries.
+        let ctrl = unsafe { (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0 };
+        let alt = unsafe { (GetKeyState(i32::from(VK_MENU.0)) as u16 & 0x8000) != 0 };
+        let shift = unsafe { (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 };
+        // SAFETY: Read-only focus query.
+        let focused = unsafe { GetFocus() };
+        let in_address = focused == self.address_bar.address_hwnd();
+        let in_search = focused == self.address_bar.search_hwnd();
+        let in_list = focused == self.list.hwnd();
+
+        if self.editing_label {
+            return false;
+        }
+
+        // Pane cycling (F6 / Shift+F6)
+        if vk == VK_F6.0 && !ctrl && !alt {
+            self.cycle_pane(shift);
+            return true;
+        }
+
+        // Address bar focus (Alt+D / Ctrl+L / F4)
+        if (alt && vk == b'D' as u16)
+            || (ctrl && vk == b'L' as u16)
+            || (!ctrl && !alt && vk == VK_F4.0)
+        {
+            self.address_bar.focus_address();
+            return true;
+        }
+
+        // Search focus (Ctrl+F / Ctrl+E)
+        if ctrl && !alt && (vk == b'F' as u16 || vk == b'E' as u16) {
+            self.address_bar.focus_search();
+            return true;
+        }
+
+        // Enter / Escape inside Address bar or Search box
+        if in_address {
+            if vk == VK_RETURN.0 {
+                self.navigate_from_address_bar();
+                return true;
+            }
+            if vk == VK_ESCAPE.0 {
+                self.address_bar
+                    .set_address_text(&self.tabs.active().location.address_text());
+                // SAFETY: Returns focus to file list.
+                let _ = unsafe { SetFocus(self.list.hwnd()) };
+                return true;
+            }
+            return false;
+        }
+        if in_search {
+            if vk == VK_RETURN.0 {
+                self.start_recursive_search();
+                return true;
+            }
+            if vk == VK_ESCAPE.0 {
+                self.address_bar.clear_search();
+                self.on_search_text_changed();
+                // SAFETY: Returns focus to file list.
+                let _ = unsafe { SetFocus(self.list.hwnd()) };
+                return true;
+            }
+            return false;
+        }
+
+        // History / Up navigation
+        if alt && vk == VK_LEFT.0 {
+            if self.tabs.go_back() {
+                self.load_active_tab();
+            }
+            return true;
+        }
+        if alt && vk == VK_RIGHT.0 {
+            if self.tabs.go_forward() {
+                self.load_active_tab();
+            }
+            return true;
+        }
+        if alt && vk == VK_UP.0 {
+            if self.tabs.go_up() {
+                self.load_active_tab();
+            }
+            return true;
+        }
+
+        // Tab shortcuts
+        if ctrl && !alt && !shift && vk == b'T' as u16 {
+            let loc = self.tabs.active().location.clone();
+            self.tabs.new_tab(loc);
+            self.load_active_tab();
+            UiaAnnouncer::announce(
+                self.hwnd,
+                &format!("New tab, {} tabs open", self.tabs.tabs().len()),
+            );
+            return true;
+        }
+        if ctrl && !alt && !shift && vk == b'W' as u16 {
+            if self.tabs.tabs().len() > 1 {
+                let idx = self.tabs.active_index();
+                if self.tabs.close_tab(idx) {
+                    self.load_active_tab();
+                    UiaAnnouncer::announce(
+                        self.hwnd,
+                        &format!("Closed tab, {} tabs remaining", self.tabs.tabs().len()),
+                    );
+                }
+            } else {
+                // SAFETY: Closes window when closing the last tab via Ctrl+W.
+                let _ = unsafe { PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+            return true;
+        }
+        if ctrl && vk == VK_TAB.0 {
+            if shift {
+                self.tabs.prev_tab();
+            } else {
+                self.tabs.next_tab();
+            }
+            self.load_active_tab();
+            UiaAnnouncer::announce(
+                self.hwnd,
+                &format!("Tab {}", self.tabs.active().location.display_title()),
+            );
+            return true;
+        }
+        if ctrl && !alt && (b'1' as u16..=b'9' as u16).contains(&vk) {
+            let idx = (vk - b'1' as u16) as usize;
+            if self.tabs.switch_to(idx) {
+                self.load_active_tab();
+            }
+            return true;
+        }
+        if ctrl && !alt && !shift && vk == b'N' as u16 {
+            (self.on_new_window)(self.tabs.active().location.clone());
+            return true;
+        }
+        if ctrl && shift && vk == b'N' as u16 {
+            self.do_create_folder();
+            return true;
+        }
+        if ctrl && shift && vk == b'C' as u16 {
+            self.do_copy_paths_as_text();
+            return true;
+        }
+        if ctrl && !alt && vk == b'H' as u16 {
+            self.toggle_hidden_files();
+            return true;
+        }
+        if vk == VK_F5.0 {
+            self.load_active_tab();
+            return true;
+        }
+
+        // File list actions
+        if in_list {
+            if vk == VK_RETURN.0 && alt {
+                if let Some(first) = self.selected_full_paths().first() {
+                    let _ = show_properties_dialog(self.hwnd, first);
+                }
+                return true;
+            }
+            if vk == VK_RETURN.0 && !ctrl && !alt {
+                self.activate_focused_item();
+                return true;
+            }
+            if vk == VK_BACK.0 && !ctrl && !alt {
+                if self.tabs.go_up() {
+                    self.load_active_tab();
+                }
+                return true;
+            }
+            if vk == VK_F2.0 {
+                if let Some(row) = self.list.focused_row() {
+                    self.list.begin_inline_rename_stem(row);
+                }
+                return true;
+            }
+            if vk == VK_DELETE.0 {
+                self.do_delete(shift);
+                return true;
+            }
+            if ctrl && !alt && vk == b'A' as u16 {
+                self.view.selection_mut().select_all();
+                self.list.sync_selection_from_set(self.view.selection());
+                self.update_status_summary();
+                UiaAnnouncer::announce(
+                    self.hwnd,
+                    &format!("Selected all {} items", self.view.visible_len()),
+                );
+                return true;
+            }
+            if ctrl && !alt && vk == b'C' as u16 {
+                self.do_copy_or_cut(DropEffect::Copy);
+                return true;
+            }
+            if ctrl && !alt && vk == b'X' as u16 {
+                self.do_copy_or_cut(DropEffect::Move);
+                return true;
+            }
+            if ctrl && !alt && vk == b'V' as u16 {
+                self.do_paste();
+                return true;
+            }
+            if ctrl && !alt && vk == b'Z' as u16 {
+                self.do_undo();
+                return true;
+            }
+            if ctrl && !alt && vk == b'Y' as u16 {
+                self.do_redo();
+                return true;
+            }
+            if vk == VK_APPS.0 || (shift && vk == VK_F10.0) {
+                let pt = self.focused_item_screen_point();
+                self.show_context_menu_at(pt);
+                return true;
+            }
+        }
+
+        false
+    }
+
+    fn focused_item_screen_point(&self) -> POINT {
+        let mut pt = POINT::default();
+        if let Some(row) = self.list.focused_row() {
+            let mut rc = RECT::default();
+            // SAFETY: Queries bounding rect of focused item inside ListView.
+            unsafe {
+                let _ = SendMessageW(
+                    self.list.hwnd(),
+                    LVM_GETITEMRECT,
+                    WPARAM(row),
+                    LPARAM(std::ptr::from_mut(&mut rc) as isize),
+                );
+                pt.x = rc.left + 16;
+                pt.y = rc.bottom;
+                let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.list.hwnd(), &mut pt);
+            }
+            return pt;
+        }
+        // SAFETY: Fallback to current cursor position.
+        let _ = unsafe { GetCursorPos(&mut pt) };
+        pt
+    }
+
+    fn handle_command(&mut self, id: usize, notify_code: u16) {
+        if id == ID_EDIT_SEARCH && notify_code == EN_CHANGE as u16 {
+            self.on_search_text_changed();
+            return;
+        }
+        match id {
+            ID_BTN_NEW_TAB => {
+                let loc = self.tabs.active().location.clone();
+                self.tabs.new_tab(loc);
+                self.load_active_tab();
+            }
+            ID_BTN_CLOSE_TAB => {
+                let idx = self.tabs.active_index();
+                if self.tabs.close_tab(idx) {
+                    self.load_active_tab();
+                }
+            }
+            ID_BTN_BACK => {
+                if self.tabs.go_back() {
+                    self.load_active_tab();
+                }
+            }
+            ID_BTN_FORWARD => {
+                if self.tabs.go_forward() {
+                    self.load_active_tab();
+                }
+            }
+            ID_BTN_UP => {
+                if self.tabs.go_up() {
+                    self.load_active_tab();
+                }
+            }
+            ID_BTN_REFRESH => self.load_active_tab(),
+            ID_CMD_NEW_FOLDER => self.do_create_folder(),
+            ID_CMD_NEW_FILE => self.do_create_file(),
+            ID_CMD_CUT => self.do_copy_or_cut(DropEffect::Move),
+            ID_CMD_COPY => self.do_copy_or_cut(DropEffect::Copy),
+            ID_CMD_PASTE => self.do_paste(),
+            ID_CMD_RENAME => {
+                if let Some(row) = self.list.focused_row() {
+                    self.list.begin_inline_rename_stem(row);
+                }
+            }
+            ID_CMD_DELETE => self.do_delete(false),
+            ID_CMD_SORT => self.show_sort_menu(),
+            ID_CMD_VIEW => self.show_view_menu(),
+            ID_CMD_ZIP => self.do_zip_selected(),
+            ID_CMD_UNZIP => self.do_unzip_selected(),
+            ID_CMD_RECYCLE_RESTORE => self.restore_selected_recycled(),
+            _ => {}
+        }
+    }
+
+    fn handle_notify(&mut self, lparam: LPARAM) -> LRESULT {
+        if lparam.0 == 0 {
+            return LRESULT(0);
+        }
+        // SAFETY: `lparam` points to a valid `NMHDR` header for the duration of `WM_NOTIFY`.
+        let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
+        let id = hdr.idFrom;
+        let code = hdr.code;
+
+        if id == ID_LIST_FILES {
+            match code {
+                LVN_GETDISPINFOW => {
+                    // SAFETY: `LVN_GETDISPINFOW` payload is `NMLVDISPINFOW`.
+                    let lvdi = unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) };
+                    let dir = self.current_dir().unwrap_or_default();
+                    VirtualListView::handle_get_disp_info(lvdi, &self.view, &mut self.icons, &dir);
+                    return LRESULT(0);
+                }
+                LVN_ODFINDITEMW => {
+                    // SAFETY: `LVN_ODFINDITEMW` payload is `NMLVFINDITEMW`.
+                    let find = unsafe { &*(lparam.0 as *const NMLVFINDITEMW) };
+                    return LRESULT(VirtualListView::handle_od_find_item(find, &self.view));
+                }
+                LVN_COLUMNCLICK => {
+                    // SAFETY: `LVN_COLUMNCLICK` payload is `NMLISTVIEW`.
+                    let nmlv = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+                    let col = match nmlv.iSubItem {
+                        0 => SortColumn::Name,
+                        1 => SortColumn::Modified,
+                        2 => SortColumn::Type,
+                        3 => SortColumn::Size,
+                        _ => return LRESULT(0),
+                    };
+                    let mut spec = self.tabs.active().sort;
+                    if spec.column == col {
+                        spec.direction = if spec.direction == SortDirection::Ascending {
+                            SortDirection::Descending
+                        } else {
+                            SortDirection::Ascending
+                        };
+                    } else {
+                        spec.column = col;
+                        spec.direction = SortDirection::Ascending;
+                    }
+                    self.apply_sort(spec);
+                    return LRESULT(0);
+                }
+                LVN_ITEMCHANGED => {
+                    self.update_status_summary();
+                    return LRESULT(0);
+                }
+                LVN_BEGINLABELEDITW => {
+                    self.editing_label = true;
+                    // Confirm inline edit control exists.
+                    // SAFETY: Standard ListView edit control query.
+                    let _ = unsafe {
+                        SendMessageW(self.list.hwnd(), LVM_GETEDITCONTROL, WPARAM(0), LPARAM(0))
+                    };
+                    return LRESULT(0);
+                }
+                LVN_ENDLABELEDITW => {
+                    self.editing_label = false;
+                    // SAFETY: `LVN_ENDLABELEDITW` payload is `NMLVDISPINFOW`.
+                    let lvdi = unsafe { &*(lparam.0 as *const NMLVDISPINFOW) };
+                    if !lvdi.item.pszText.is_null() {
+                        // SAFETY: `pszText` is NUL-terminated UTF-16 new filename.
+                        let new_name = unsafe { lvdi.item.pszText.to_string() }.unwrap_or_default();
+                        let row = usize::try_from(lvdi.item.iItem).ok();
+                        if !new_name.is_empty() {
+                            if let (Some(dir), Some(r)) = (self.current_dir(), row) {
+                                if let Some(entry) = self.view.visible_entry(r) {
+                                    let old_path = dir.join(entry.name);
+                                    let backend = WindowsShellOpBackend::new(self.hwnd);
+                                    if let Ok(rec) = backend.rename(&old_path, &new_name) {
+                                        self.undo.push(rec);
+                                        self.tabs.active_mut().pending_select = Some(new_name);
+                                        UiaAnnouncer::announce(self.hwnd, "Item renamed");
+                                        self.load_active_tab();
+                                        return LRESULT(1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                NM_DBLCLK => {
+                    self.activate_focused_item();
+                    return LRESULT(0);
+                }
+                NM_RCLICK => {
+                    // SAFETY: `NM_RCLICK` from ListView carries `NMITEMACTIVATE` with client point.
+                    let act = unsafe { &*(lparam.0 as *const NMITEMACTIVATE) };
+                    let mut pt = act.ptAction;
+                    // SAFETY: Converts ListView client point to screen coordinates.
+                    let _ = unsafe {
+                        windows::Win32::Graphics::Gdi::ClientToScreen(self.list.hwnd(), &mut pt)
+                    };
+                    self.show_context_menu_at(pt);
+                    return LRESULT(0);
+                }
+                _ => {}
+            }
+        } else if id == ID_TREE_NAV {
+            match code {
+                TVN_ITEMEXPANDINGW => {
+                    // SAFETY: `TVN_ITEMEXPANDINGW` payload is `NMTREEVIEWW`.
+                    let nmtv = unsafe { &*(lparam.0 as *const NMTREEVIEWW) };
+                    self.tree.expand_node(nmtv.itemNew.hItem, &mut self.icons);
+                    return LRESULT(0);
+                }
+                TVN_SELCHANGEDW => {
+                    // SAFETY: `TVN_SELCHANGEDW` payload is `NMTREEVIEWW`.
+                    let nmtv = unsafe { &*(lparam.0 as *const NMTREEVIEWW) };
+                    if let Some(kind) = self.tree.kind_of(nmtv.itemNew.hItem).cloned() {
+                        let target = match kind {
+                            TreeNodeKind::QuickAccess => Location::QuickAccess,
+                            TreeNodeKind::ThisPc => Location::ThisPc,
+                            TreeNodeKind::RecycleBin => Location::RecycleBin,
+                            TreeNodeKind::Network => Location::Network,
+                            TreeNodeKind::Pinned(p)
+                            | TreeNodeKind::KnownFolder(p)
+                            | TreeNodeKind::Drive(p)
+                            | TreeNodeKind::Directory(p) => Location::Path(p),
+                            TreeNodeKind::NetworkShare(unc) => Location::Path(PathBuf::from(unc)),
+                        };
+                        self.navigate_to(target);
+                    }
+                    return LRESULT(0);
+                }
+                _ => {}
+            }
+        } else if id == ID_TAB_CONTROL && code == TCN_SELCHANGE {
+            if let Some(sel) = self.tab_bar.current_selection() {
+                if self.tabs.switch_to(sel) {
+                    self.load_active_tab();
+                }
+            }
+        }
+        LRESULT(0)
+    }
+
+    fn apply_theme_live(&mut self) {
+        self.theme = detect_theme();
+        init_app_dark_mode_menus(self.theme.dark_mode);
+        apply_window_theme(self.hwnd, &self.theme, true);
+        self.tab_bar.apply_theme(&self.theme);
+        self.address_bar.apply_theme(&self.theme);
+        self.command_bar.apply_theme(&self.theme);
+        self.tree.apply_theme(&self.theme);
+        self.list.apply_theme(&self.theme);
+        apply_control_theme(self.status_hwnd, &self.theme);
+        // SAFETY: Forces full repaint of updated theme colors.
+        unsafe {
+            let _ = InvalidateRect(self.hwnd, None, true);
+        }
+    }
+
+    fn apply_dpi(&mut self, new_dpi: u32) {
+        self.dpi = new_dpi;
+        let old_font = self.font;
+        self.font = create_ui_font(new_dpi, 9, false);
+        self.tab_bar.set_font(self.font);
+        self.address_bar.set_font(self.font);
+        self.command_bar.set_font(self.font);
+        // SAFETY: Updates font on tree, list, and status bar.
+        unsafe {
+            for h in [self.tree.hwnd(), self.list.hwnd(), self.status_hwnd] {
+                let _ = SendMessageW(h, WM_SETFONT, WPARAM(self.font.0 as usize), LPARAM(1));
+            }
+        }
+        delete_font(old_font);
+        self.layout_children();
+    }
+}
+
+/// Intercepts Explorer window keyboard shortcuts inside the main Win32 message loop.
+///
+/// Returns `true` if `msg` was consumed and should not be forwarded to `TranslateMessage`.
+pub fn handle_explorer_message_shortcut(msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN {
+        return false;
+    }
+    let target = OPEN_EXPLORER_HWNDS.with(|list| {
+        list.borrow()
+            .iter()
+            .copied()
+            .find(|&h| h == msg.hwnd || unsafe { IsChild(h, msg.hwnd) }.as_bool())
+    });
+    let Some(win_hwnd) = target else {
+        return false;
+    };
+    // SAFETY: `win_hwnd` is a live `ExplorerWindow` registered in `OPEN_EXPLORER_HWNDS`.
+    let raw = unsafe { GetWindowLongPtrW(win_hwnd, GWLP_USERDATA) };
+    if raw == 0 {
+        return false;
+    }
+    // SAFETY: Non-null `GWLP_USERDATA` points to live `ExplorerWindow` on this STA thread.
+    let win = unsafe { &mut *(raw as *mut ExplorerWindow) };
+    win.handle_key_shortcut(msg.wParam.0 as u16)
+}
+
+unsafe extern "system" fn explorer_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: Reads `ExplorerWindow` pointer stored in `GWLP_USERDATA` (0 before initialization).
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if raw != 0 {
+        // SAFETY: Valid heap-allocated `ExplorerWindow` owned until `WM_NCDESTROY`.
+        let win = unsafe { &mut *(raw as *mut ExplorerWindow) };
+        match msg {
+            WM_SIZE => {
+                win.layout_children();
+                return LRESULT(0);
+            }
+            WM_ERASEBKGND => {
+                if win.theme.use_custom_chrome() {
+                    let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+                    let mut rc = RECT::default();
+                    // SAFETY: Paints chrome background with theme color using temporary solid brush.
+                    unsafe {
+                        let _ = GetClientRect(hwnd, &mut rc);
+                        let brush = CreateSolidBrush(COLORREF(win.theme.colors.chrome_bg.0));
+                        let _ = FillRect(hdc, &rc, brush);
+                        let _ = DeleteObject(brush);
+                    }
+                    return LRESULT(1);
+                }
+            }
+            WM_COMMAND => {
+                let id = wparam.0 & 0xFFFF;
+                let code = ((wparam.0 >> 16) & 0xFFFF) as u16;
+                win.handle_command(id, code);
+                return LRESULT(0);
+            }
+            WM_NOTIFY => {
+                return win.handle_notify(lparam);
+            }
+            WM_APP_ENUM_BATCH => {
+                win.drain_enum_events();
+                return LRESULT(0);
+            }
+            WM_APP_SEARCH_BATCH => {
+                win.drain_search_events();
+                return LRESULT(0);
+            }
+            WM_APP_WATCH_EVENT => {
+                win.drain_watch_events();
+                return LRESULT(0);
+            }
+            WM_APP_ICON_READY => {
+                for row in win.icons.poll_ready_updates() {
+                    win.list.redraw_rows(row, row);
+                }
+                return LRESULT(0);
+            }
+            WM_APP_OP_DONE => {
+                win.drain_op_completions();
+                return LRESULT(0);
+            }
+            WM_APP_OPEN_TAB => {
+                win.drain_pending_tabs();
+                return LRESULT(0);
+            }
+            WM_APP_DROP_FILES => {
+                win.drain_drop_payloads();
+                return LRESULT(0);
+            }
+            WM_SETTINGCHANGE => {
+                win.apply_theme_live();
+                return LRESULT(0);
+            }
+            WM_DPICHANGED => {
+                let new_dpi = (wparam.0 & 0xFFFF) as u32;
+                win.apply_dpi(new_dpi);
+                return LRESULT(0);
+            }
+            WM_DEVICECHANGE => {
+                win.tree.refresh_drives(&mut win.icons);
+                if win.tabs.active().location == Location::ThisPc {
+                    win.load_active_tab();
+                }
+                return LRESULT(0);
+            }
+            WM_CLOSE => {
+                // SAFETY: Triggers normal window destruction.
+                let _ = unsafe { DestroyWindow(hwnd) };
+                return LRESULT(0);
+            }
+            WM_DESTROY => {
+                revoke_drop_target(win.list.hwnd());
+                delete_font(win.font);
+                win.font = HFONT::default();
+                OPEN_EXPLORER_HWNDS.with(|list| list.borrow_mut().retain(|&h| h != hwnd));
+                let should_quit = OPEN_EXPLORER_HWNDS.with(|list| list.borrow().is_empty())
+                    && QUIT_ON_LAST_CLOSE.with(|q| *q.borrow());
+                if should_quit {
+                    // SAFETY: Ends message loop when last standalone Explorer window closes.
+                    unsafe { PostQuitMessage(0) };
+                }
+                return LRESULT(0);
+            }
+            WM_NCDESTROY => {
+                // SAFETY: Reclaims owned `ExplorerWindow` allocation exactly once on final teardown.
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    drop(Box::from_raw(raw as *mut ExplorerWindow));
+                }
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
+    // SAFETY: Standard Win32 default window procedure.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn expand_env_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var_name = &after[..end];
+            if !var_name.is_empty() {
+                if let Ok(val) = std::env::var(var_name) {
+                    out.push_str(&val);
+                } else {
+                    out.push('%');
+                    out.push_str(var_name);
+                    out.push('%');
+                }
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        out.push('%');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Ensures `path` is normalized for display (strips `\\?\` prefix if present).
+#[allow(dead_code)]
+pub fn clean_display_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+/// Helper used by `address_bar` / tests to read a window title cleanly.
+#[allow(dead_code)]
+pub fn window_title_text(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    // SAFETY: Read-only window title query into stack buffer.
+    let len =
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut buf) } as usize;
+    from_wide(&buf[..len.min(buf.len())])
+}
