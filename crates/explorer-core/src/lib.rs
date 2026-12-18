@@ -10,8 +10,10 @@ pub mod fs_enum;
 pub mod model;
 pub mod nav;
 pub mod ops;
+pub mod recycle;
 pub mod search;
 pub mod selection;
+pub mod shell_model;
 pub mod sort;
 pub mod view;
 pub mod watcher;
@@ -33,8 +35,14 @@ pub use model::{
 };
 pub use nav::{Location, TabManager, TabState};
 pub use ops::{FileOpBackend, FileOpError, FileOpOutcome, StdFsOpBackend, UndoRecord, UndoStack};
+pub use recycle::{enumerate_recycle_bin_dir, parse_recycle_i_file, RecycleItem};
 pub use search::{spawn_recursive_search, SearchEvent, SearchHit};
 pub use selection::{SelectedIndices, SelectionSet};
+pub use shell_model::{
+    decode_shell_tray_data, is_startup_approved, AppBarEdge, AppBarManager, AppEntry, AppIndex,
+    ScreenRect, TrayAction, TrayIconKey, TrayIconState, TrayRegistry, NIF_GUID, NIF_ICON,
+    NIF_MESSAGE, NIF_STATE, NIF_TIP,
+};
 pub use sort::{compare_entries, natural_cmp, SortColumn, SortDirection, SortSpec};
 pub use view::DirectoryView;
 pub use watcher::{DirectoryWatcher, WatchEvent};
