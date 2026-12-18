@@ -256,27 +256,15 @@ fn test_enum_generation_cancellation_drops_stale_batches() {
         "cancelled gen 1 scan should terminate early (finished={raw_gen1_finished}, raw_entries={raw_gen1_entries})"
     );
 
-    // Case 2: Mid-stream cancellation via bounded(1) channel after receiving first batch (512),
-    // followed by a fresh valid scan that completes with all 2,000 files.
+    // Case 2: Mid-stream cancellation via rendezvous bounded(0) channel — bumping generation
+    // before accepting batch 1 means the worker either aborts before batch 1 (channel closes)
+    // or is blocked inside `send(Batch(512))` and aborts at the next check (<= 768 entries).
     let gen_mid = counter.next();
-    let (tx_mid, rx_mid) = bounded(1);
+    let (tx_mid, rx_mid) = bounded(0);
     spawn_directory_enum(root.clone(), gen_mid, counter.clone(), tx_mid, None);
 
-    let first_event = rx_mid
-        .recv_timeout(Duration::from_secs(5))
-        .expect("should receive first batch");
-    let first_len = match first_event {
-        EnumEvent::Batch { gen, entries } => {
-            assert_eq!(gen, gen_mid);
-            assert_eq!(entries.len(), 512);
-            entries.len()
-        }
-        other => panic!("expected initial Batch of 512, got {other:?}"),
-    };
-
-    // Bump generation mid-stream and verify worker stops early.
-    let gen_final = counter.next();
-    let mut mid_total = first_len;
+    let _gen_bump = counter.next();
+    let mut mid_total = 0usize;
     let mut mid_finished = false;
     for ev in rx_mid {
         match ev {
@@ -292,6 +280,19 @@ fn test_enum_generation_cancellation_drops_stale_batches() {
         !mid_finished && mid_total < FILE_COUNT,
         "mid-stream cancelled scan should stop before completing (finished={mid_finished}, total={mid_total})"
     );
+
+    // Empty path must return an error instead of enumerating `\*` (current drive root).
+    let (tx_empty, rx_empty) = unbounded();
+    let gen_empty = counter.next();
+    spawn_directory_enum(PathBuf::new(), gen_empty, counter.clone(), tx_empty, None);
+    let empty_ev = rx_empty
+        .recv_timeout(Duration::from_secs(5))
+        .expect("empty path should emit error event");
+    assert!(
+        matches!(empty_ev, EnumEvent::Error { gen, .. } if gen == gen_empty),
+        "empty path must produce EnumEvent::Error, got {empty_ev:?}"
+    );
+    let gen_final = counter.next();
 
     // Run final active generation and verify all 2,000 files arrive cleanly.
     let (tx_ok, rx_ok) = unbounded();

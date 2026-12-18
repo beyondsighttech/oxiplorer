@@ -360,6 +360,12 @@ pub(crate) fn scan_directory_entries<F>(dir: &Path, mut on_entry: F) -> io::Resu
 where
     F: FnMut(EnumEntry) -> ScanControl,
 {
+    if dir.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty directory path",
+        ));
+    }
     let pattern = build_search_pattern(dir);
     let mut find_data = WIN32_FIND_DATAW::default();
 

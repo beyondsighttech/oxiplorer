@@ -87,18 +87,27 @@ impl Drop for OwnedHandle {
 struct PendingDirectoryIo {
     dir_handle: OwnedHandle,
     io_event: OwnedHandle,
-    overlapped: Box<OVERLAPPED>,
-    buffer: Box<[u32; WATCH_BUFFER_DWORDS]>,
+    /// Raw heap allocation owned via `Box::into_raw` so Rust never forms `&OVERLAPPED` or
+    /// `Box` `noalias` assertions while the Windows kernel mutates it asynchronously.
+    overlapped: std::ptr::NonNull<OVERLAPPED>,
+    /// Raw heap allocation owned via `Box::into_raw` for the same kernel aliasing reason.
+    buffer: std::ptr::NonNull<[u32; WATCH_BUFFER_DWORDS]>,
     io_pending: bool,
 }
 
 impl PendingDirectoryIo {
     fn new(dir_handle: OwnedHandle, io_event: OwnedHandle) -> Self {
+        let overlapped_ptr = Box::into_raw(Box::new(OVERLAPPED::default()));
+        let buffer_ptr = Box::into_raw(Box::new([0u32; WATCH_BUFFER_DWORDS]));
+        // SAFETY: `Box::into_raw` always returns a non-null, properly aligned pointer.
+        let overlapped = unsafe { std::ptr::NonNull::new_unchecked(overlapped_ptr) };
+        // SAFETY: `Box::into_raw` always returns a non-null, properly aligned pointer.
+        let buffer = unsafe { std::ptr::NonNull::new_unchecked(buffer_ptr) };
         Self {
             dir_handle,
             io_event,
-            overlapped: Box::new(OVERLAPPED::default()),
-            buffer: Box::new([0u32; WATCH_BUFFER_DWORDS]),
+            overlapped,
+            buffer,
             io_pending: false,
         }
     }
@@ -119,10 +128,14 @@ impl PendingDirectoryIo {
         // worker thread.
         unsafe { ResetEvent(self.io_event.raw()) }?;
 
-        *self.overlapped = OVERLAPPED {
-            hEvent: self.io_event.raw(),
-            ..OVERLAPPED::default()
-        };
+        // SAFETY: `self.io_pending` is false, so the kernel holds no reference to
+        // `self.overlapped`, and `self.overlapped` points to a valid heap-allocated `OVERLAPPED`.
+        unsafe {
+            self.overlapped.as_ptr().write(OVERLAPPED {
+                hEvent: self.io_event.raw(),
+                ..OVERLAPPED::default()
+            });
+        }
 
         let filter = FILE_NOTIFY_CHANGE_FILE_NAME
             | FILE_NOTIFY_CHANGE_DIR_NAME
@@ -131,26 +144,25 @@ impl PendingDirectoryIo {
             | FILE_NOTIFY_CHANGE_LAST_WRITE
             | FILE_NOTIFY_CHANGE_CREATION;
 
-        let buf_bytes = (self.buffer.len() * std::mem::size_of::<u32>()) as u32;
+        let buf_bytes = (WATCH_BUFFER_DWORDS * std::mem::size_of::<u32>()) as u32;
 
         // SAFETY:
         // - `self.dir_handle` is a valid directory handle opened with
         //   `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED`.
-        // - `self.buffer` is a heap-allocated, 4-byte (DWORD) aligned 64 KiB buffer whose
-        //   address stays stable across moves of `self`.
-        // - `self.overlapped` is heap-allocated at a stable address with `hEvent` pointing
-        //   to `self.io_event`.
-        // - `Drop` guarantees `CancelIoEx` + blocking `GetOverlappedResult` run before
-        //   either `self.buffer` or `self.overlapped` can ever be dropped.
+        // - `self.buffer` is a raw heap-allocated, 4-byte (DWORD) aligned 64 KiB buffer whose
+        //   address stays stable and is never aliased by a Rust reference while `io_pending`.
+        // - `self.overlapped` is a raw heap-allocated `OVERLAPPED` with `hEvent = io_event`.
+        // - `Drop` guarantees `CancelIoEx` + blocking `GetOverlappedResult(..., true)` complete
+        //   before either raw allocation is reclaimed via `Box::from_raw`.
         let res = unsafe {
             ReadDirectoryChangesW(
                 self.dir_handle.raw(),
-                self.buffer.as_mut_ptr().cast::<c_void>(),
+                self.buffer.as_ptr().cast::<c_void>(),
                 buf_bytes,
                 false,
                 filter,
                 None,
-                Some(self.overlapped.as_mut()),
+                Some(self.overlapped.as_ptr()),
                 None,
             )
         };
@@ -174,14 +186,16 @@ impl PendingDirectoryIo {
     /// Collects the completed overlapped result after `io_event` has been signaled.
     fn collect_completed(&mut self) -> Result<u32, windows::core::Error> {
         let mut bytes_transferred = 0u32;
-        // SAFETY: `self.io_event` was signaled by `WaitForMultipleObjects`, and both
-        // `self.dir_handle` and `self.overlapped` remain live and valid.
+        // SAFETY: `self.io_event` was signaled by `WaitForMultipleObjects`. Passing the raw
+        // `self.overlapped.as_ptr()` avoids forming `&OVERLAPPED` while the kernel may still
+        // hold the IRP, and `bWait = true` guarantees the IRP has fully completed before
+        // `self.io_pending` is cleared.
         let res = unsafe {
             GetOverlappedResult(
                 self.dir_handle.raw(),
-                self.overlapped.as_ref(),
+                self.overlapped.as_ptr(),
                 &mut bytes_transferred,
-                false,
+                true,
             )
         };
         self.io_pending = false;
@@ -194,7 +208,7 @@ impl PendingDirectoryIo {
             !self.io_pending,
             "cannot read overlapped buffer while kernel I/O is pending"
         );
-        let max_bytes = self.buffer.len() * std::mem::size_of::<u32>();
+        let max_bytes = WATCH_BUFFER_DWORDS * std::mem::size_of::<u32>();
         let len = bytes_transferred.min(max_bytes);
         // SAFETY: `self.io_pending` is false (the kernel has completed and released the
         // buffer), every element of `self.buffer` is initialized `u32`, and `len <= max_bytes`.
@@ -205,25 +219,28 @@ impl PendingDirectoryIo {
 impl Drop for PendingDirectoryIo {
     fn drop(&mut self) {
         if self.io_pending {
-            // SAFETY: `self.dir_handle` is still open and `self.overlapped` points to the
-            // exact `OVERLAPPED` structure registered with the in-flight `ReadDirectoryChangesW`.
-            // Issuing `CancelIoEx` followed by blocking `GetOverlappedResult(..., true)` ensures
-            // the kernel finishes accessing both `self.overlapped` and `self.buffer` before
-            // Rust drops any struct fields.
+            // SAFETY: `self.dir_handle` is still open and `self.overlapped.as_ptr()` points to
+            // the exact `OVERLAPPED` structure registered with the in-flight
+            // `ReadDirectoryChangesW` without forming any Rust reference to kernel-owned memory.
+            // `CancelIoEx` followed by blocking `GetOverlappedResult(..., true)` ensures the
+            // kernel finishes accessing both allocations before `Box::from_raw` frees them.
             unsafe {
-                let _ = CancelIoEx(
-                    self.dir_handle.raw(),
-                    Some(self.overlapped.as_ref() as *const OVERLAPPED),
-                );
+                let _ = CancelIoEx(self.dir_handle.raw(), Some(self.overlapped.as_ptr()));
                 let mut bytes_transferred = 0u32;
                 let _ = GetOverlappedResult(
                     self.dir_handle.raw(),
-                    self.overlapped.as_ref(),
+                    self.overlapped.as_ptr(),
                     &mut bytes_transferred,
                     true,
                 );
             }
             self.io_pending = false;
+        }
+        // SAFETY: `self.io_pending` is now false (all kernel I/O drained), and both pointers
+        // were originally created via `Box::into_raw` in `PendingDirectoryIo::new`.
+        unsafe {
+            drop(Box::from_raw(self.overlapped.as_ptr()));
+            drop(Box::from_raw(self.buffer.as_ptr()));
         }
     }
 }
