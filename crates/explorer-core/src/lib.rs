@@ -22,7 +22,7 @@ use thiserror::Error;
 
 pub use archive::{compress_to_zip, extract_zip};
 pub use cli::{is_virtual_clsid, parse_cli_args, CliCommand};
-pub use config::{AppConfig, AppTarget, PinnedApp, ViewMode};
+pub use config::{AppConfig, AppTarget, PinnedApp, StartMenuStyle, TaskbarStyle, ViewMode};
 pub use filter::{FilterQuery, SizePredicate};
 pub use format::{format_attrs_utf16, format_filetime_utf16, format_size_utf16, format_type_utf16};
 pub use fs_enum::{

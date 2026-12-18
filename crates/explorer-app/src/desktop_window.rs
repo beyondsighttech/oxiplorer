@@ -1,0 +1,422 @@
+//! Multi-monitor Desktop background window (`Progman` / `RexplorerPreview_Desktop`) with
+//! WIC wallpaper rendering and auto-arranged virtual `SysListView32` desktop icons.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use crossbeam_channel::{unbounded, Receiver, Sender};
+use explorer_core::{
+    AppConfig, DirectoryView, DirectoryWatcher, EntryStore, ViewMode, WatchEvent,
+    FILE_ATTRIBUTE_DIRECTORY,
+};
+use explorer_win32::context_menu::{show_classic_context_menu, ContextMenuResult};
+use explorer_win32::icons::IconCache;
+use explorer_win32::listview::VirtualListView;
+use explorer_win32::shell_hooks::{
+    enumerate_taskbar_windows, primary_monitor_rect, register_shell_window,
+};
+use explorer_win32::shell_ops::shell_execute;
+use explorer_win32::theme::ThemeState;
+use explorer_win32::uia::set_accessible_name;
+use explorer_win32::wallpaper::WallpaperRenderer;
+use explorer_win32::window::{
+    current_hinstance, init_common_controls, register_window_class, to_wide,
+};
+use explorer_win32::Win32Result;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, PAINTSTRUCT,
+};
+use windows::Win32::UI::Controls::{
+    LVN_GETDISPINFOW, LVN_ODFINDITEMW, NMHDR, NMITEMACTIVATE, NMLVDISPINFOW, NMLVFINDITEMW,
+    NM_DBLCLK, NM_RCLICK,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, GetSystemMetrics, GetWindowLongPtrW, IsIconic, IsWindow,
+    MoveWindow, PostMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA, HMENU,
+    HWND_BOTTOM, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_NCDESTROY,
+    WM_NOTIFY, WM_PAINT, WM_SETTINGCHANGE, WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_POPUP, WS_VISIBLE,
+};
+
+const ID_DESKTOP_LIST: usize = 3001;
+const WM_APP_DESKTOP_WATCH: u32 = WM_APP + 20;
+const WM_APP_DESKTOP_ICON: u32 = WM_APP + 21;
+
+thread_local! {
+    static MINIMIZED_BY_SHOW_DESKTOP: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Desktop background host owning multi-monitor wallpaper + primary-monitor virtual icon list.
+pub struct DesktopWindow {
+    hwnd: HWND,
+    virtual_origin: (i32, i32),
+    wallpaper: WallpaperRenderer,
+    list: VirtualListView,
+    icons: IconCache,
+    view: DirectoryView,
+    entry_dirs: Vec<PathBuf>,
+    _watchers: Vec<DirectoryWatcher>,
+    watch_rx: Receiver<WatchEvent>,
+}
+
+impl DesktopWindow {
+    /// Creates and displays the Desktop host window.
+    pub fn create(
+        preview: bool,
+        theme: &ThemeState,
+        _config: Rc<RefCell<AppConfig>>,
+    ) -> Win32Result<HWND> {
+        init_common_controls();
+        let class_name = if preview {
+            "RexplorerPreview_Desktop"
+        } else {
+            "Progman"
+        };
+        register_window_class(class_name, Some(desktop_wnd_proc))?;
+
+        // SAFETY: Read-only virtual screen geometry metrics.
+        let (vx, vy, vw, vh) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN).max(800),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN).max(600),
+            )
+        };
+
+        let cls = to_wide(class_name);
+        let title = to_wide("Desktop");
+        let style = WINDOW_STYLE(WS_POPUP.0 | WS_VISIBLE.0 | WS_CLIPCHILDREN.0);
+        let ex_style = WINDOW_EX_STYLE(WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0);
+
+        // SAFETY: Valid registered class name and screen coordinates.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex_style,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                style,
+                vx,
+                vy,
+                vw,
+                vh,
+                HWND::default(),
+                HMENU::default(),
+                current_hinstance(),
+                None,
+            )
+        }?;
+
+        let _ = set_accessible_name(hwnd, "Desktop");
+        if !preview {
+            register_shell_window(hwnd);
+        }
+
+        let hwnd_raw = hwnd.0 as usize;
+        let icon_notify: Arc<dyn Fn(u32) + Send + Sync> = Arc::new(move |row| {
+            // SAFETY: Asynchronous repaint hint to desktop UI thread.
+            let _ = unsafe {
+                PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_APP_DESKTOP_ICON,
+                    WPARAM(row as usize),
+                    LPARAM(0),
+                )
+            };
+        });
+        let icons = IconCache::new(icon_notify)?;
+        let list = VirtualListView::create(hwnd, ID_DESKTOP_LIST, theme, &icons)?;
+        list.set_view_mode(ViewMode::LargeIcons);
+        let _ = set_accessible_name(list.hwnd(), "Desktop");
+
+        let (watch_tx, watch_rx) = unbounded();
+        let watchers = start_desktop_watchers(hwnd, watch_tx);
+
+        let mut state = Box::new(Self {
+            hwnd,
+            virtual_origin: (vx, vy),
+            wallpaper: WallpaperRenderer::load_current(),
+            list,
+            icons,
+            view: DirectoryView::new(Arc::new(EntryStore::new())),
+            entry_dirs: Vec::new(),
+            _watchers: watchers,
+            watch_rx,
+        });
+
+        state.layout_primary_list();
+        state.reload_desktop_items();
+
+        let ptr = Box::into_raw(state);
+        // SAFETY: Stores owned `DesktopWindow` in `GWLP_USERDATA`; reclaimed in `WM_NCDESTROY`.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+
+        Ok(hwnd)
+    }
+
+    /// Toggles Show Desktop (`Win+D`): minimizes open windows or restores the previously minimized set.
+    pub fn toggle_show_desktop() {
+        MINIMIZED_BY_SHOW_DESKTOP.with(|slot| {
+            let mut saved = slot.borrow_mut();
+            let live_saved: Vec<HWND> = saved
+                .iter()
+                .copied()
+                .filter(|&h| unsafe { IsWindow(h).as_bool() && IsIconic(h).as_bool() })
+                .collect();
+            if !live_saved.is_empty() {
+                for h in live_saved {
+                    // SAFETY: Restores previously minimized top-level window.
+                    let _ = unsafe { ShowWindow(h, SW_RESTORE) };
+                }
+                saved.clear();
+                return;
+            }
+            saved.clear();
+            for win in enumerate_taskbar_windows() {
+                if !win.is_minimized {
+                    // SAFETY: Minimizes visible top-level window for Show Desktop.
+                    let _ = unsafe { ShowWindow(win.hwnd, SW_MINIMIZE) };
+                    saved.push(win.hwnd);
+                }
+            }
+        });
+    }
+
+    fn layout_primary_list(&self) {
+        let pm = primary_monitor_rect();
+        let x = pm.left - self.virtual_origin.0 + 12;
+        let y = pm.top - self.virtual_origin.1 + 12;
+        let w = (pm.right - pm.left - 24).max(200);
+        let h = (pm.bottom - pm.top - 72).max(200);
+        // SAFETY: Positions owned primary-monitor virtual ListView inside Desktop window.
+        unsafe {
+            let _ = MoveWindow(self.list.hwnd(), x, y, w, h, true);
+        }
+    }
+
+    fn reload_desktop_items(&mut self) {
+        let mut store = EntryStore::new();
+        self.entry_dirs.clear();
+        for dir in desktop_directories() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.filter_map(Result::ok) {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.eq_ignore_ascii_case("desktop.ini") {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let attrs = if meta.is_dir() {
+                    FILE_ATTRIBUTE_DIRECTORY
+                } else {
+                    0x20
+                };
+                if store.try_push(&name, meta.len(), 0, 0, attrs).is_some() {
+                    self.entry_dirs.push(dir.clone());
+                }
+            }
+        }
+        self.view.set_store(Arc::new(store));
+        self.list.set_item_count(self.view.visible_len());
+        // SAFETY: Repaints updated desktop icons.
+        unsafe {
+            let _ = InvalidateRect(self.list.hwnd(), None, false);
+        }
+    }
+
+    fn activate_focused(&self) {
+        let Some(row) = self.list.focused_row() else {
+            return;
+        };
+        let Some(idx) = self.view.entry_index_at_row(row) else {
+            return;
+        };
+        let Some(entry) = self.view.visible_entry(row) else {
+            return;
+        };
+        if let Some(dir) = self.entry_dirs.get(idx as usize) {
+            let full = dir.join(entry.name);
+            let _ = shell_execute(self.hwnd, &full, None, None);
+        }
+    }
+
+    fn show_menu_at(&mut self, pt: POINT) {
+        let user_desktop = desktop_directories().into_iter().next().unwrap_or_default();
+        let names: Vec<String> = self
+            .list
+            .selected_rows()
+            .into_iter()
+            .filter_map(|r| self.view.visible_entry(r).map(|e| e.name.to_string()))
+            .collect();
+        if let Ok(ContextMenuResult::InterceptedVerb(v)) =
+            show_classic_context_menu(self.hwnd, &user_desktop, &names, pt, &[])
+        {
+            if v == "open" {
+                self.activate_focused();
+            }
+        }
+    }
+}
+
+fn desktop_directories() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(up) = std::env::var_os("USERPROFILE") {
+        let p = PathBuf::from(up).join("Desktop");
+        if p.is_dir() {
+            dirs.push(p);
+        }
+    }
+    if let Some(pub_dir) = std::env::var_os("PUBLIC") {
+        let p = PathBuf::from(pub_dir).join("Desktop");
+        if p.is_dir() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+
+fn start_desktop_watchers(hwnd: HWND, tx: Sender<WatchEvent>) -> Vec<DirectoryWatcher> {
+    let raw = hwnd.0 as usize;
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        // SAFETY: Posts refresh message to desktop UI thread.
+        let _ = unsafe {
+            PostMessageW(
+                HWND(raw as *mut _),
+                WM_APP_DESKTOP_WATCH,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+    });
+    desktop_directories()
+        .into_iter()
+        .filter_map(|d| DirectoryWatcher::start(d, 200, tx.clone(), Some(Arc::clone(&wake))).ok())
+        .collect()
+}
+
+unsafe extern "system" fn desktop_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: Retrieves owned `DesktopWindow` pointer stored in `GWLP_USERDATA`.
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if raw != 0 {
+        // SAFETY: Pointer remains live until `WM_NCDESTROY`.
+        let desk = unsafe { &mut *(raw as *mut DesktopWindow) };
+        match msg {
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                // SAFETY: Standard Win32 `BeginPaint`/`EndPaint` pair.
+                unsafe {
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    desk.wallpaper.paint(hdc, desk.virtual_origin);
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                return LRESULT(0);
+            }
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+                desk.wallpaper = WallpaperRenderer::load_current();
+                desk.layout_primary_list();
+                // SAFETY: Repaints desktop wallpaper after display or theme change.
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                return LRESULT(0);
+            }
+            WM_APP_DESKTOP_WATCH => {
+                while desk.watch_rx.try_recv().is_ok() {}
+                desk.reload_desktop_items();
+                return LRESULT(0);
+            }
+            WM_APP_DESKTOP_ICON => {
+                for row in desk.icons.poll_ready_updates() {
+                    desk.list.redraw_rows(row, row);
+                }
+                return LRESULT(0);
+            }
+            WM_NOTIFY => {
+                if lparam.0 != 0 {
+                    // SAFETY: `lparam` points to `NMHDR` during `WM_NOTIFY`.
+                    let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
+                    if hdr.idFrom == ID_DESKTOP_LIST {
+                        match hdr.code {
+                            LVN_GETDISPINFOW => {
+                                // SAFETY: `LVN_GETDISPINFOW` payload is `NMLVDISPINFOW`.
+                                let lvdi = unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) };
+                                let dir = usize::try_from(lvdi.item.iItem)
+                                    .ok()
+                                    .and_then(|r| desk.view.entry_index_at_row(r))
+                                    .and_then(|i| desk.entry_dirs.get(i as usize))
+                                    .cloned()
+                                    .unwrap_or_default();
+                                VirtualListView::handle_get_disp_info(
+                                    lvdi,
+                                    &desk.view,
+                                    &mut desk.icons,
+                                    &dir,
+                                );
+                                return LRESULT(0);
+                            }
+                            LVN_ODFINDITEMW => {
+                                // SAFETY: `LVN_ODFINDITEMW` payload is `NMLVFINDITEMW`.
+                                let find = unsafe { &*(lparam.0 as *const NMLVFINDITEMW) };
+                                return LRESULT(VirtualListView::handle_od_find_item(
+                                    find, &desk.view,
+                                ));
+                            }
+                            NM_DBLCLK => {
+                                desk.activate_focused();
+                                return LRESULT(0);
+                            }
+                            NM_RCLICK => {
+                                // SAFETY: `NM_RCLICK` payload is `NMITEMACTIVATE`.
+                                let act = unsafe { &*(lparam.0 as *const NMITEMACTIVATE) };
+                                let mut pt = act.ptAction;
+                                // SAFETY: Converts client point to screen coordinates.
+                                let _ = unsafe { ClientToScreen(desk.list.hwnd(), &mut pt) };
+                                desk.show_menu_at(pt);
+                                return LRESULT(0);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            WM_NCDESTROY => {
+                // SAFETY: Reclaims owned `DesktopWindow` allocation exactly once.
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    drop(Box::from_raw(raw as *mut DesktopWindow));
+                }
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
+    // SAFETY: Standard default window procedure.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}

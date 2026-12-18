@@ -5,7 +5,9 @@ use std::sync::atomic::AtomicBool;
 
 use explorer_core::archive::{compress_to_zip, extract_zip};
 use explorer_core::cli::{is_virtual_clsid, parse_cli_args, CliCommand};
-use explorer_core::config::{AppConfig, AppTarget, PinnedApp, ViewMode};
+use explorer_core::config::{
+    AppConfig, AppTarget, PinnedApp, StartMenuStyle, TaskbarStyle, ViewMode,
+};
 use explorer_core::nav::{Location, TabManager};
 use explorer_core::ops::{FileOpBackend, StdFsOpBackend, UndoStack};
 use explorer_core::{SortColumn, SortDirection, SortSpec};
@@ -93,6 +95,8 @@ fn test_config_json_roundtrip() {
             direction: SortDirection::Descending,
             folders_first: true,
         },
+        start_menu_style: StartMenuStyle::ClassicWin7,
+        taskbar_style: TaskbarStyle::Uncluttered,
     };
 
     cfg.save(&cfg_path).expect("save config");
@@ -101,6 +105,8 @@ fn test_config_json_roundtrip() {
 
     let missing = AppConfig::load(&dir.path().join("missing.json"));
     assert_eq!(missing.view_mode, ViewMode::Details);
+    assert_eq!(missing.start_menu_style, StartMenuStyle::Win11);
+    assert_eq!(missing.taskbar_style, TaskbarStyle::Standard);
 }
 
 #[test]

@@ -1,0 +1,279 @@
+//! Full Windows Shell session coordinator (`--shell` and safe side-by-side `--shell --preview`).
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::thread;
+
+use anyhow::Result;
+use crossbeam_channel::unbounded;
+use explorer_core::{AppConfig, AppEntry, AppIndex, Location};
+use explorer_win32::ipc::{pipe_name_for_current_user, start_ipc_server, IpcMessage};
+use explorer_win32::logon::{run_logon_startup_once, signal_shell_ready_events};
+use explorer_win32::theme::detect_theme;
+use explorer_win32::uwp::{
+    enumerate_start_menu_shortcuts, enumerate_taskbar_pinned_seed, enumerate_uwp_apps,
+};
+use explorer_win32::window::ComStaGuard;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT, MOD_WIN,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, PostMessageW, TranslateMessage, MSG, WM_APP, WM_HOTKEY,
+};
+
+use crate::desktop_window::DesktopWindow;
+use crate::explorer_window::{
+    active_explorer_hwnd, handle_explorer_message_shortcut, open_tab_in_window,
+    set_quit_on_last_close, ExplorerWindow,
+};
+use crate::quick_link::show_quick_link_menu;
+use crate::run_dialog::{handle_run_dialog_key, RunDialog};
+use crate::start_menu::{handle_start_menu_key, StartMenuWindow};
+use crate::taskbar_window::{TaskbarCallbacks, TaskbarWindow};
+
+const HK_WIN_E: i32 = 1;
+const HK_WIN_R: i32 = 2;
+const HK_WIN_D: i32 = 3;
+const HK_WIN_M: i32 = 4;
+const HK_WIN_T: i32 = 5;
+const HK_WIN_B: i32 = 6;
+const HK_WIN_X: i32 = 7;
+
+const WM_APP_SHELL_IPC: u32 = WM_APP + 150;
+const WM_APP_INDEX_READY: u32 = WM_APP + 151;
+
+/// Runs the complete `rexplorer` Windows Shell session (Desktop, Taskbar, Tray, Start, Run, Win+X).
+pub struct ShellSession;
+
+impl ShellSession {
+    /// Starts Desktop, Taskbar, Start Menu index, Run dialog, Win+X, IPC, and hotkeys.
+    ///
+    /// When `preview == true`, runs non-invasively side-by-side with stock `explorer.exe`
+    /// without altering `SPI_SETWORKAREA`, registering `Win+*` hotkeys, or running logon startups.
+    pub fn run(preview: bool) -> Result<()> {
+        let config_path = AppConfig::default_config_path();
+        let mut loaded = AppConfig::load(&config_path);
+        if loaded.taskbar_pins.is_empty() {
+            loaded.taskbar_pins = enumerate_taskbar_pinned_seed();
+        }
+        let config = Rc::new(RefCell::new(loaded));
+        let theme = detect_theme();
+        set_quit_on_last_close(false);
+
+        let app_index = Rc::new(RefCell::new(AppIndex::new(Vec::new())));
+
+        let open_explorer_fn: Rc<dyn Fn(Location)> = {
+            let cfg = Rc::clone(&config);
+            Rc::new(move |loc| {
+                let cfg_inner = Rc::clone(&cfg);
+                let opener_clone: Rc<dyn Fn(Location)> = Rc::new({
+                    let c2 = Rc::clone(&cfg_inner);
+                    move |l2| {
+                        let _ = ExplorerWindow::create(
+                            l2,
+                            None,
+                            false,
+                            Rc::clone(&c2),
+                            Rc::new(|_| {}),
+                        );
+                    }
+                });
+                let _ = ExplorerWindow::create(loc, None, false, cfg_inner, opener_clone);
+            })
+        };
+
+        let _desktop_hwnd = DesktopWindow::create(preview, &theme, Rc::clone(&config))?;
+
+        let run_cb: Rc<dyn Fn(HWND)> = {
+            let cfg = Rc::clone(&config);
+            Rc::new(move |owner| RunDialog::show(owner, Rc::clone(&cfg)))
+        };
+        let start_cb: Rc<dyn Fn(HWND)> = {
+            let cfg = Rc::clone(&config);
+            let idx = Rc::clone(&app_index);
+            let open_exp = Rc::clone(&open_explorer_fn);
+            let open_run = Rc::clone(&run_cb);
+            Rc::new(move |tb_hwnd| {
+                let t = detect_theme();
+                StartMenuWindow::toggle(
+                    tb_hwnd,
+                    &t,
+                    Rc::clone(&cfg),
+                    Rc::clone(&idx),
+                    Rc::clone(&open_exp),
+                    Rc::clone(&open_run),
+                );
+            })
+        };
+        let quick_link_cb: Rc<dyn Fn(HWND)> = {
+            let open_exp = Rc::clone(&open_explorer_fn);
+            let open_run = Rc::clone(&run_cb);
+            Rc::new(move |owner| {
+                let home = std::env::var_os("USERPROFILE")
+                    .map(|p| Location::Path(PathBuf::from(p)))
+                    .unwrap_or(Location::ThisPc);
+                show_quick_link_menu(owner, &|| open_exp(home.clone()), &|| open_run(owner));
+            })
+        };
+
+        let taskbar_hwnd = TaskbarWindow::create(
+            preview,
+            &theme,
+            Rc::clone(&config),
+            TaskbarCallbacks {
+                on_toggle_start: Rc::clone(&start_cb),
+                on_open_run: Rc::clone(&run_cb),
+                on_show_desktop: Rc::new(DesktopWindow::toggle_show_desktop),
+                on_quick_link: Rc::clone(&quick_link_cb),
+                on_open_explorer: Rc::clone(&open_explorer_fn),
+            },
+        )?;
+
+        // Index Win32 + UWP Start Menu apps on a background thread so shell startup is instant.
+        let (idx_tx, idx_rx) = unbounded::<Vec<AppEntry>>();
+        let tb_raw = taskbar_hwnd.0 as usize;
+        let _ = thread::Builder::new()
+            .name("rexplorer-app-index".to_string())
+            .spawn(move || {
+                let _com = ComStaGuard::init();
+                let mut entries = enumerate_start_menu_shortcuts();
+                entries.extend(enumerate_uwp_apps());
+                if idx_tx.send(entries).is_ok() {
+                    // SAFETY: Posts wake message to shell thread.
+                    let _ = unsafe {
+                        PostMessageW(
+                            HWND(tb_raw as *mut _),
+                            WM_APP_INDEX_READY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        )
+                    };
+                }
+            });
+
+        // Start per-user named-pipe IPC so `rexplorer <path>` opens inside the shell session.
+        let (ipc_tx, ipc_rx) = unbounded::<IpcMessage>();
+        let pipe_name = pipe_name_for_current_user(preview);
+        let _ipc_server = start_ipc_server(
+            pipe_name,
+            Arc::new(move |msg| {
+                if ipc_tx.send(msg).is_ok() {
+                    // SAFETY: Wakes shell UI loop on incoming IPC request.
+                    let _ = unsafe {
+                        PostMessageW(
+                            HWND(tb_raw as *mut _),
+                            WM_APP_SHELL_IPC,
+                            WPARAM(0),
+                            LPARAM(0),
+                        )
+                    };
+                }
+            }),
+        )
+        .ok();
+
+        if !preview {
+            register_shell_hotkeys(taskbar_hwnd);
+            signal_shell_ready_events();
+            let _ = thread::Builder::new()
+                .name("rexplorer-logon".to_string())
+                .spawn(move || {
+                    let _ = run_logon_startup_once();
+                });
+        }
+
+        let mut msg = MSG::default();
+        // SAFETY: Standard Win32 shell message pump.
+        while unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) }.as_bool() {
+            if msg.message == WM_APP_INDEX_READY {
+                while let Ok(entries) = idx_rx.try_recv() {
+                    *app_index.borrow_mut() = AppIndex::new(entries);
+                }
+                continue;
+            }
+            if msg.message == WM_APP_SHELL_IPC {
+                while let Ok(IpcMessage::OpenPath {
+                    path,
+                    select,
+                    new_window,
+                }) = ipc_rx.try_recv()
+                {
+                    let loc = path.map_or(Location::ThisPc, Location::Path);
+                    let sel = select
+                        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+                    if !new_window {
+                        if let Some(target) = active_explorer_hwnd() {
+                            open_tab_in_window(target, loc, sel);
+                            continue;
+                        }
+                    }
+                    let _ = ExplorerWindow::create(
+                        loc,
+                        sel,
+                        false,
+                        Rc::clone(&config),
+                        Rc::clone(&open_explorer_fn),
+                    );
+                }
+                continue;
+            }
+            if msg.message == WM_HOTKEY {
+                match msg.wParam.0 as i32 {
+                    HK_WIN_E => open_explorer_fn(Location::ThisPc),
+                    HK_WIN_R => run_cb(taskbar_hwnd),
+                    HK_WIN_D | HK_WIN_M => DesktopWindow::toggle_show_desktop(),
+                    HK_WIN_T => TaskbarWindow::focus_taskbar_strip(taskbar_hwnd),
+                    HK_WIN_B => TaskbarWindow::focus_system_tray(taskbar_hwnd),
+                    HK_WIN_X => quick_link_cb(taskbar_hwnd),
+                    _ => {}
+                }
+                continue;
+            }
+            if handle_start_menu_key(&msg)
+                || handle_run_dialog_key(&msg)
+                || handle_explorer_message_shortcut(&msg)
+            {
+                continue;
+            }
+            // SAFETY: Standard Win32 message dispatch.
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+        }
+
+        if !preview {
+            unregister_shell_hotkeys(taskbar_hwnd);
+        }
+        Ok(())
+    }
+}
+
+fn register_shell_hotkeys(hwnd: HWND) {
+    let mods = HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_NOREPEAT.0);
+    let keys = [
+        (HK_WIN_E, u32::from(b'E')),
+        (HK_WIN_R, u32::from(b'R')),
+        (HK_WIN_D, u32::from(b'D')),
+        (HK_WIN_M, u32::from(b'M')),
+        (HK_WIN_T, u32::from(b'T')),
+        (HK_WIN_B, u32::from(b'B')),
+        (HK_WIN_X, u32::from(b'X')),
+    ];
+    for (id, vk) in keys {
+        // SAFETY: Registers per-shell Win+* global hotkey on owned taskbar HWND.
+        let _ = unsafe { RegisterHotKey(hwnd, id, mods, vk) };
+    }
+}
+
+fn unregister_shell_hotkeys(hwnd: HWND) {
+    for id in [
+        HK_WIN_E, HK_WIN_R, HK_WIN_D, HK_WIN_M, HK_WIN_T, HK_WIN_B, HK_WIN_X,
+    ] {
+        // SAFETY: Unregisters hotkey IDs registered above.
+        let _ = unsafe { UnregisterHotKey(hwnd, id) };
+    }
+}

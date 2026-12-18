@@ -4,9 +4,15 @@
 
 mod address_bar;
 mod command_bar;
+mod desktop_window;
 mod dialogs;
 mod explorer_window;
+mod quick_link;
+mod run_dialog;
+mod shell_session;
+mod start_menu;
 mod tab_bar;
+mod taskbar_window;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -25,7 +31,7 @@ use explorer_win32::shell_switch::{
 };
 use explorer_win32::window::ComStaGuard;
 use tracing_subscriber::EnvFilter;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PostMessageW, TranslateMessage, MSG, WM_APP,
@@ -35,6 +41,7 @@ use crate::explorer_window::{
     active_explorer_hwnd, handle_explorer_message_shortcut, open_tab_in_window,
     set_quit_on_last_close, ExplorerWindow,
 };
+use crate::shell_session::ShellSession;
 
 const WM_APP_IPC_WAKE: u32 = WM_APP + 100;
 
@@ -86,11 +93,7 @@ fn main() -> Result<()> {
             new_window,
             synthetic_1m,
         } => run_standalone_explorer(location, select, new_window, synthetic_1m),
-        CliCommand::Shell { preview } => {
-            // Full shell session wired in Task 12; launch explorer fallback if invoked early.
-            let _ = preview;
-            run_standalone_explorer(None, None, true, false)
-        }
+        CliCommand::Shell { preview } => ShellSession::run(preview),
         _ => Ok(()),
     }
 }
@@ -206,8 +209,8 @@ fn run_standalone_explorer(
                         PostMessageW(
                             HWND(main_raw as *mut _),
                             WM_APP_IPC_WAKE,
-                            windows::Win32::Foundation::WPARAM(0),
-                            windows::Win32::Foundation::LPARAM(0),
+                            WPARAM(0),
+                            LPARAM(0),
                         )
                     };
                 }

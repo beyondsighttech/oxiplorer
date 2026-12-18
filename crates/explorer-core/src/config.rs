@@ -40,6 +40,29 @@ pub enum ViewMode {
     LargeIcons,
 }
 
+/// User-selectable Start Menu layout style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum StartMenuStyle {
+    /// Single-column Windows 11-inspired search + pinned/all apps menu.
+    #[default]
+    Win11,
+    /// Beloved classic two-column Windows 7 Start Menu (left pinned/all apps + bottom search,
+    /// right quick places: User, Documents, Downloads, Pictures, Music, Computer, Control Panel,
+    /// Settings, Run, Shut down).
+    ClassicWin7,
+}
+
+/// User-selectable Taskbar density / clutter mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TaskbarStyle {
+    /// Full taskbar with Start, Run button, pinned apps, running windows, tray, and full OS status.
+    #[default]
+    Standard,
+    /// Clean, uncluttered minimal taskbar (hides standalone Run button, trims redundant labels,
+    /// compact height while preserving full screen-reader accessibility).
+    Uncluttered,
+}
+
 /// Persisted user configuration for `rexplorer`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -62,6 +85,10 @@ pub struct AppConfig {
     pub view_mode: ViewMode,
     /// Default directory sort specification.
     pub sort: SortSpec,
+    /// Active Start Menu style (`Win11` or `ClassicWin7`).
+    pub start_menu_style: StartMenuStyle,
+    /// Active Taskbar density style (`Standard` or `Uncluttered`).
+    pub taskbar_style: TaskbarStyle,
 }
 
 impl Default for AppConfig {
@@ -76,6 +103,8 @@ impl Default for AppConfig {
             show_extensions: true,
             view_mode: ViewMode::Details,
             sort: SortSpec::default(),
+            start_menu_style: StartMenuStyle::Win11,
+            taskbar_style: TaskbarStyle::Standard,
         }
     }
 }
