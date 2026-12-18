@@ -10,6 +10,7 @@ pub mod logon;
 pub mod sensors;
 pub mod shell_hooks;
 pub mod shell_ops;
+pub mod shell_switch;
 pub mod theme;
 pub mod treeview;
 pub mod uia;
