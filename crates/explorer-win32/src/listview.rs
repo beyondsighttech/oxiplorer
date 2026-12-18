@@ -1,0 +1,410 @@
+//! Virtualized `SysListView32` (`LVS_OWNERDATA`) capable of 1,000,000+ rows with O(1) updates.
+
+use std::cell::RefCell;
+use std::path::Path;
+
+use explorer_core::{
+    format_attrs_utf16, format_filetime_utf16, format_size_utf16, format_type_utf16, DirectoryView,
+    SelectionSet, ViewMode,
+};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::Controls::{
+    EM_SETSEL, LVCFMT_LEFT, LVCFMT_RIGHT, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW,
+    LVIF_IMAGE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS,
+    LVM_EDITLABELW, LVM_ENSUREVISIBLE, LVM_GETEDITCONTROL, LVM_GETITEMCOUNT, LVM_GETNEXTITEM,
+    LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
+    LVM_SETVIEW, LVNI_FOCUSED, LVNI_SELECTED, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL,
+    LVSIL_NORMAL, LVSIL_SMALL, LVS_EDITLABELS, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
+    LVS_EX_INFOTIP, LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS,
+    LV_VIEW_DETAILS, LV_VIEW_ICON, LV_VIEW_LIST, LV_VIEW_SMALLICON, NMLVDISPINFOW, NMLVFINDITEMW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, GetWindowTextW, SendMessageW, HMENU, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD,
+    WS_TABSTOP, WS_VISIBLE,
+};
+
+use crate::icons::IconCache;
+use crate::theme::{apply_control_theme, ThemeState};
+use crate::uia::set_accessible_name;
+use crate::window::{current_hinstance, from_wide, to_wide};
+use crate::Win32Result;
+
+thread_local! {
+    static TEXT_SCRATCH: RefCell<Vec<u16>> = RefCell::new(Vec::with_capacity(260));
+}
+
+/// Native Win32 `SysListView32` in `LVS_OWNERDATA` virtual mode.
+pub struct VirtualListView {
+    hwnd: HWND,
+}
+
+impl VirtualListView {
+    /// Creates a virtual `SysListView32` child control with shared system image lists and UIA name `"File list"`.
+    pub fn create(
+        parent: HWND,
+        id: usize,
+        theme: &ThemeState,
+        icons: &IconCache,
+    ) -> Win32Result<Self> {
+        let class = to_wide("SysListView32");
+        let title = to_wide("File list");
+        let style = WINDOW_STYLE(
+            WS_CHILD.0
+                | WS_VISIBLE.0
+                | WS_TABSTOP.0
+                | LVS_OWNERDATA
+                | LVS_REPORT
+                | LVS_SHOWSELALWAYS
+                | LVS_EDITLABELS
+                | LVS_SHAREIMAGELISTS,
+        );
+
+        // SAFETY: `class` and `title` are NUL-terminated UTF-16; `parent` is a valid HWND.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                style,
+                0,
+                0,
+                100,
+                100,
+                parent,
+                HMENU(id as *mut _),
+                current_hinstance(),
+                None,
+            )
+        }?;
+
+        let ex_style = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP;
+        // SAFETY: Standard ListView extended style message on our created HWND.
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                LVM_SETEXTENDEDLISTVIEWSTYLE,
+                WPARAM(ex_style as usize),
+                LPARAM(ex_style as isize),
+            );
+            let _ = SendMessageW(
+                hwnd,
+                LVM_SETIMAGELIST,
+                WPARAM(LVSIL_SMALL as usize),
+                LPARAM(icons.small_image_list().0),
+            );
+            let _ = SendMessageW(
+                hwnd,
+                LVM_SETIMAGELIST,
+                WPARAM(LVSIL_NORMAL as usize),
+                LPARAM(icons.large_image_list().0),
+            );
+        }
+
+        let lv = Self { hwnd };
+        lv.apply_theme(theme);
+        let _ = set_accessible_name(hwnd, "File list");
+        Ok(lv)
+    }
+
+    /// Returns the underlying `SysListView32` window handle.
+    #[must_use]
+    pub const fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    /// Applies light/dark theme colors while strictly respecting Windows High Contrast.
+    pub fn apply_theme(&self, theme: &ThemeState) {
+        apply_control_theme(self.hwnd, theme);
+        if !theme.use_custom_chrome() {
+            return;
+        }
+        // SAFETY: `self.hwnd` is a valid `SysListView32` handle.
+        unsafe {
+            let bg = LPARAM(theme.colors.window_bg.0 as isize);
+            let fg = LPARAM(theme.colors.window_fg.0 as isize);
+            let _ = SendMessageW(self.hwnd, LVM_SETBKCOLOR, WPARAM(0), bg);
+            let _ = SendMessageW(self.hwnd, LVM_SETTEXTBKCOLOR, WPARAM(0), bg);
+            let _ = SendMessageW(self.hwnd, LVM_SETTEXTCOLOR, WPARAM(0), fg);
+        }
+    }
+
+    /// Updates the virtual item count in O(1) without invalidating or resetting scroll position.
+    pub fn set_item_count(&self, count: usize) {
+        let clamped = count.min(i32::MAX as usize);
+        let flags = (LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as isize;
+        // SAFETY: `self.hwnd` is a valid `LVS_OWNERDATA` ListView.
+        unsafe {
+            let _ = SendMessageW(self.hwnd, LVM_SETITEMCOUNT, WPARAM(clamped), LPARAM(flags));
+        }
+    }
+
+    /// Returns the current virtual item count reported by the control.
+    #[must_use]
+    pub fn item_count(&self) -> usize {
+        // SAFETY: `self.hwnd` is a valid ListView.
+        let res = unsafe { SendMessageW(self.hwnd, LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0)) };
+        res.0.max(0) as usize
+    }
+
+    /// Redraws a range of visible virtual rows (e.g. after async icon resolution).
+    pub fn redraw_rows(&self, first: u32, last: u32) {
+        // SAFETY: `self.hwnd` is a valid ListView.
+        unsafe {
+            let _ = SendMessageW(
+                self.hwnd,
+                LVM_REDRAWITEMS,
+                WPARAM(first as usize),
+                LPARAM(last as isize),
+            );
+        }
+    }
+
+    /// Switches between Details, List, Small Icons, and Large Icons views.
+    pub fn set_view_mode(&self, mode: ViewMode) {
+        let lv_view = match mode {
+            ViewMode::Details => LV_VIEW_DETAILS,
+            ViewMode::List => LV_VIEW_LIST,
+            ViewMode::SmallIcons => LV_VIEW_SMALLICON,
+            ViewMode::LargeIcons => LV_VIEW_ICON,
+        };
+        // SAFETY: `self.hwnd` is a valid ComCtl32 v6 ListView.
+        unsafe {
+            let _ = SendMessageW(self.hwnd, LVM_SETVIEW, WPARAM(lv_view as usize), LPARAM(0));
+        }
+    }
+
+    /// Inserts Details-view columns `(header, width_px, right_aligned)`.
+    pub fn set_columns(&self, cols: &[(&str, i32, bool)]) {
+        for (i, &(label, width, right)) in cols.iter().enumerate() {
+            let mut wide = to_wide(label);
+            let mut col = LVCOLUMNW {
+                mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT | LVCF_SUBITEM,
+                fmt: if right { LVCFMT_RIGHT } else { LVCFMT_LEFT },
+                cx: width,
+                pszText: windows::core::PWSTR(wide.as_mut_ptr()),
+                iSubItem: i as i32,
+                ..LVCOLUMNW::default()
+            };
+            // SAFETY: `col` and `wide` stay alive for the synchronous `SendMessageW` call.
+            unsafe {
+                let _ = SendMessageW(
+                    self.hwnd,
+                    LVM_INSERTCOLUMNW,
+                    WPARAM(i),
+                    LPARAM(std::ptr::from_mut(&mut col) as isize),
+                );
+            }
+        }
+    }
+
+    /// Clears selection, selects and focuses `row`, and optionally scrolls it into view.
+    pub fn set_focus_and_select(&self, row: usize, ensure_visible: bool) {
+        let both = LVIS_SELECTED.0 | LVIS_FOCUSED.0;
+        self.set_item_state_raw(-1, 0, both);
+        if let Ok(idx) = i32::try_from(row) {
+            self.set_item_state_raw(idx, both, both);
+            if ensure_visible {
+                // SAFETY: `self.hwnd` is valid; `LPARAM(0)` ensures full visibility.
+                unsafe {
+                    let _ = SendMessageW(self.hwnd, LVM_ENSUREVISIBLE, WPARAM(row), LPARAM(0));
+                }
+            }
+        }
+    }
+
+    /// Returns the currently focused row index, if any.
+    #[must_use]
+    pub fn focused_row(&self) -> Option<usize> {
+        // SAFETY: `self.hwnd` is a valid ListView.
+        let res = unsafe {
+            SendMessageW(
+                self.hwnd,
+                LVM_GETNEXTITEM,
+                WPARAM(usize::MAX),
+                LPARAM(LVNI_FOCUSED as isize),
+            )
+        };
+        usize::try_from(res.0).ok()
+    }
+
+    /// Returns all currently selected row indices reported by the ListView.
+    #[must_use]
+    pub fn selected_rows(&self) -> Vec<usize> {
+        let mut rows = Vec::new();
+        let mut cur = -1isize;
+        loop {
+            // SAFETY: `self.hwnd` is a valid ListView.
+            let next = unsafe {
+                SendMessageW(
+                    self.hwnd,
+                    LVM_GETNEXTITEM,
+                    WPARAM(cur as usize),
+                    LPARAM(LVNI_SELECTED as isize),
+                )
+            }
+            .0;
+            if next < 0 {
+                break;
+            }
+            rows.push(next as usize);
+            cur = next;
+        }
+        rows
+    }
+
+    /// Starts inline rename on `row` (`F2`) and pre-selects only the filename stem (excluding extension).
+    pub fn begin_inline_rename_stem(&self, row: usize) {
+        // SAFETY: `self.hwnd` is valid; `LVM_EDITLABELW` returns the inline edit HWND.
+        let edit_raw = unsafe { SendMessageW(self.hwnd, LVM_EDITLABELW, WPARAM(row), LPARAM(0)) }.0;
+        let edit_hwnd = if edit_raw != 0 {
+            HWND(edit_raw as *mut _)
+        } else {
+            // SAFETY: Fallback query for active inline edit control.
+            let h = unsafe { SendMessageW(self.hwnd, LVM_GETEDITCONTROL, WPARAM(0), LPARAM(0)) }.0;
+            HWND(h as *mut _)
+        };
+        if edit_hwnd.0.is_null() {
+            return;
+        }
+        let mut buf = [0u16; 512];
+        // SAFETY: `edit_hwnd` is valid and `buf` is a live writable UTF-16 slice.
+        let len = unsafe { GetWindowTextW(edit_hwnd, &mut buf) } as usize;
+        let name = from_wide(&buf[..len.min(buf.len())]);
+        let stem_utf16_len = match name.rfind('.') {
+            Some(dot_byte) if dot_byte > 0 => name[..dot_byte].encode_utf16().count(),
+            _ => name.encode_utf16().count(),
+        };
+        // SAFETY: Selects characters `0..stem_utf16_len` inside the inline edit box.
+        unsafe {
+            let _ = SendMessageW(
+                edit_hwnd,
+                EM_SETSEL,
+                WPARAM(0),
+                LPARAM(stem_utf16_len as isize),
+            );
+        }
+    }
+
+    /// Clears all virtual items (sets item count to 0).
+    pub fn clear(&self) {
+        // SAFETY: `self.hwnd` is valid.
+        unsafe {
+            let _ = SendMessageW(self.hwnd, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    /// Synchronizes Win32 selection & focus state from a core [`SelectionSet`].
+    pub fn sync_selection_from_set(&self, set: &SelectionSet) {
+        let len = set.len();
+        let selected_count = set.selected_count();
+        if selected_count == 0 {
+            self.set_item_state_raw(-1, 0, LVIS_SELECTED.0);
+        } else if selected_count == len {
+            self.set_item_state_raw(-1, LVIS_SELECTED.0, LVIS_SELECTED.0);
+        } else {
+            self.set_item_state_raw(-1, 0, LVIS_SELECTED.0);
+            // Bound synchronous per-item Win32 messages to keep UI responsive on huge selections.
+            for row in set.selected_indices().take(4096) {
+                if let Ok(idx) = i32::try_from(row) {
+                    self.set_item_state_raw(idx, LVIS_SELECTED.0, LVIS_SELECTED.0);
+                }
+            }
+        }
+        if let Some(caret) = set.caret() {
+            if let Ok(idx) = i32::try_from(caret) {
+                self.set_item_state_raw(idx, LVIS_FOCUSED.0, LVIS_FOCUSED.0);
+            }
+        }
+    }
+
+    /// Fulfills `LVN_GETDISPINFOW` lazily for a single visible row without heap allocations.
+    pub fn handle_get_disp_info(
+        lvdi: &mut NMLVDISPINFOW,
+        view: &DirectoryView,
+        icons: &mut IconCache,
+        dir: &Path,
+    ) {
+        let row = match usize::try_from(lvdi.item.iItem) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let Some(entry) = view.visible_entry(row) else {
+            return;
+        };
+
+        if lvdi.item.iSubItem == 0 && (lvdi.item.mask & LVIF_IMAGE) != Default::default() {
+            let is_per_file = !entry.meta.is_dir()
+                && matches!(
+                    entry.ext.to_ascii_lowercase().as_str(),
+                    "exe" | "ico" | "lnk" | "cur"
+                );
+            let full_path = is_per_file.then(|| dir.join(entry.name));
+            lvdi.item.iImage = icons.icon_index(
+                entry.ext,
+                entry.meta.is_dir(),
+                full_path.as_deref(),
+                row as u32,
+            );
+        }
+
+        if (lvdi.item.mask & LVIF_TEXT) != Default::default()
+            && !lvdi.item.pszText.is_null()
+            && lvdi.item.cchTextMax > 0
+        {
+            TEXT_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                scratch.clear();
+                match lvdi.item.iSubItem {
+                    0 => scratch.extend(entry.name.encode_utf16()),
+                    1 => format_filetime_utf16(entry.meta.modified_ft, &mut scratch),
+                    2 => format_type_utf16(entry.ext, entry.meta.is_dir(), &mut scratch),
+                    3 => format_size_utf16(entry.meta.size, entry.meta.is_dir(), &mut scratch),
+                    4 => format_attrs_utf16(entry.meta.attributes, &mut scratch),
+                    _ => {}
+                }
+                let max_chars = (lvdi.item.cchTextMax as usize).saturating_sub(1);
+                let copy_len = scratch.len().min(max_chars);
+                // SAFETY: `pszText` points to a caller-allocated buffer of `cchTextMax` UTF-16 units.
+                unsafe {
+                    let dst = lvdi.item.pszText.0;
+                    std::ptr::copy_nonoverlapping(scratch.as_ptr(), dst, copy_len);
+                    *dst.add(copy_len) = 0;
+                }
+            });
+        }
+    }
+
+    /// Fulfills `LVN_ODFINDITEMW` type-ahead lookup in O(log N) via [`DirectoryView::find_prefix`].
+    #[must_use]
+    pub fn handle_od_find_item(find: &NMLVFINDITEMW, view: &DirectoryView) -> isize {
+        if find.lvfi.psz.is_null() {
+            return -1;
+        }
+        // SAFETY: `find.lvfi.psz` is a NUL-terminated UTF-16 string supplied by ComCtl32.
+        let prefix = unsafe { find.lvfi.psz.to_string() }.unwrap_or_default();
+        if prefix.is_empty() {
+            return -1;
+        }
+        let start = usize::try_from(find.iStart).unwrap_or(0);
+        view.find_prefix(&prefix, start).map_or(-1, |r| r as isize)
+    }
+
+    fn set_item_state_raw(&self, index: i32, state: u32, mask: u32) {
+        let mut item = LVITEMW {
+            state: windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(state),
+            stateMask: windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(mask),
+            ..LVITEMW::default()
+        };
+        // SAFETY: `item` lives on stack for synchronous `LVM_SETITEMSTATE`.
+        unsafe {
+            let _ = SendMessageW(
+                self.hwnd,
+                LVM_SETITEMSTATE,
+                WPARAM(index as usize),
+                LPARAM(std::ptr::from_mut(&mut item) as isize),
+            );
+        }
+    }
+}

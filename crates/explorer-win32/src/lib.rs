@@ -1,8 +1,14 @@
 //! Safe Win32, COM, DWM, UIA, and Windows Shell wrappers for `rexplorer`.
 
+pub mod clipboard;
+pub mod context_menu;
+pub mod dnd;
 pub mod icons;
 pub mod ipc;
+pub mod listview;
+pub mod shell_ops;
 pub mod theme;
+pub mod treeview;
 pub mod uia;
 pub mod window;
 
