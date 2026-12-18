@@ -1,0 +1,16 @@
+[package]
+name = "explorer-win32"
+description = "Safe Win32, COM, DWM, UIA, and Windows Shell wrappers for rexplorer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+explorer-core.workspace = true
+thiserror.workspace = true
+windows-core.workspace = true
+
+[lints]
+workspace = true

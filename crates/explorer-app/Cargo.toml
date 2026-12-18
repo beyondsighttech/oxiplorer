@@ -1,0 +1,25 @@
+[package]
+name = "explorer-app"
+description = "Native Rust Windows 11 + Classic File Explorer and Shell binary (rexplorer)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "rexplorer"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+explorer-core.workspace = true
+explorer-win32.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[build-dependencies]
+winresource.workspace = true
+
+[lints]
+workspace = true
