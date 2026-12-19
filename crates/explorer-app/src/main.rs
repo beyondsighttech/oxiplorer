@@ -1,4 +1,4 @@
-//! `rexplorer` — Native Rust Windows 11 + Classic File Explorer and Full Windows Shell.
+//! `OxiPlorer` (`oxiplorer.exe`) — Native Rust Windows 11 + Classic File Explorer and Full Windows Shell.
 
 #![windows_subsystem = "windows"]
 
@@ -104,10 +104,10 @@ fn run_cli_subcommand(cmd: &CliCommand) -> Result<()> {
     match cmd {
         CliCommand::ShellInstall => {
             let status = install_shell(&paths, &exe)?;
-            println!("Installed rexplorer as per-user HKCU Windows shell.");
+            println!("Installed OxiPlorer as per-user HKCU Windows shell.");
             println!("Recovery batch script: {}", status.recovery_bat.display());
             println!("Recovery registry file: {}", status.recovery_reg.display());
-            println!("Sign out and sign back in to start the rexplorer shell.");
+            println!("Sign out and sign back in to start the OxiPlorer shell.");
         }
         CliCommand::ShellUninstall => {
             uninstall_shell(&paths)?;
@@ -119,7 +119,7 @@ fn run_cli_subcommand(cmd: &CliCommand) -> Result<()> {
                 "HKCU Shell value: {}",
                 status.shell_value.as_deref().unwrap_or("<Windows default>")
             );
-            println!("rexplorer shell active: {}", status.is_rexplorer_shell);
+            println!("OxiPlorer shell active: {}", status.is_rexplorer_shell);
             println!("Default folder handler: {}", status.is_default_explorer);
             println!("Recovery .bat: {}", status.recovery_bat.display());
             println!("Recovery .reg: {}", status.recovery_reg.display());
@@ -131,7 +131,7 @@ fn run_cli_subcommand(cmd: &CliCommand) -> Result<()> {
         CliCommand::SetDefaultExplorer => {
             set_default_explorer(&paths, &exe)?;
             println!(
-                "Registered rexplorer as per-user default handler for Folder/Directory/Drive."
+                "Registered OxiPlorer as per-user default handler for Folder/Directory/Drive."
             );
         }
         CliCommand::UnsetDefaultExplorer => {

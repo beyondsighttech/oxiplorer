@@ -208,13 +208,13 @@ fn test_uia_explorer_controls_and_keyboard_traversal() {
     fs::create_dir(tmp.path().join("folder_a")).unwrap();
     fs::write(tmp.path().join("दस्तावेज़.txt"), b"unicode").unwrap();
 
-    let exe = env!("CARGO_BIN_EXE_rexplorer");
+    let exe = env!("CARGO_BIN_EXE_oxiplorer");
     let mut child = ChildGuard::spawn(
         Command::new(exe)
             .arg("--new-window")
             .arg(tmp.path().as_os_str()),
     );
-    let hwnd = find_window_for_pid(child.id(), "RexplorerMainWindow", Duration::from_secs(10));
+    let hwnd = find_window_for_pid(child.id(), "OxiPlorerMainWindow", Duration::from_secs(10));
 
     let uia = create_uia();
     // SAFETY: Wraps live top-level HWND in a UIA element.
@@ -297,7 +297,7 @@ fn test_uia_explorer_controls_and_keyboard_traversal() {
 fn test_uia_empty_folder_and_1m_virtual_rows_no_hang() {
     let _lock = UIA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _com = ComGuard::init();
-    let exe = env!("CARGO_BIN_EXE_rexplorer");
+    let exe = env!("CARGO_BIN_EXE_oxiplorer");
     let uia = create_uia();
 
     // 1) Empty folder -> RowCount == 0 and clean close.
@@ -309,7 +309,7 @@ fn test_uia_empty_folder_and_1m_virtual_rows_no_hang() {
     );
     let empty_hwnd = find_window_for_pid(
         empty_child.id(),
-        "RexplorerMainWindow",
+        "OxiPlorerMainWindow",
         Duration::from_secs(10),
     );
     // SAFETY: Wraps live empty-folder Explorer HWND in a UIA element.
@@ -328,7 +328,7 @@ fn test_uia_empty_folder_and_1m_virtual_rows_no_hang() {
         ChildGuard::spawn(Command::new(exe).arg("--new-window").arg("--synthetic-1m"));
     let big_hwnd = find_window_for_pid(
         big_child.id(),
-        "RexplorerMainWindow",
+        "OxiPlorerMainWindow",
         Duration::from_secs(10),
     );
     // SAFETY: Wraps live 1M-row Explorer HWND in a UIA element.
@@ -376,12 +376,12 @@ fn test_uia_empty_folder_and_1m_virtual_rows_no_hang() {
 fn test_uia_shell_preview_smoke() {
     let _lock = UIA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _com = ComGuard::init();
-    let exe = env!("CARGO_BIN_EXE_rexplorer");
+    let exe = env!("CARGO_BIN_EXE_oxiplorer");
 
     let mut child = ChildGuard::spawn(Command::new(exe).arg("--shell").arg("--preview"));
     let tb_hwnd = find_window_for_pid(
         child.id(),
-        "RexplorerPreview_TrayWnd",
+        "OxiPlorerPreview_TrayWnd",
         Duration::from_secs(10),
     );
 

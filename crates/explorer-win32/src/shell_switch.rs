@@ -18,7 +18,7 @@ use crate::window::{from_wide, to_wide};
 use crate::{Win32Error, Win32Result};
 
 const FOLDER_CLASSES: [&str; 3] = ["Folder", "Directory", "Drive"];
-const MANAGED_MARKER: &str = "RexplorerManaged";
+const MANAGED_MARKER: &str = "OxiPlorerManaged";
 
 /// Parameterized HKCU registry paths and recovery directory (allows full isolated testing).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,13 +32,13 @@ pub struct ShellRegistryPaths {
 }
 
 impl ShellRegistryPaths {
-    /// Production HKCU paths (`Winlogon`, `Software\Classes`, `%LOCALAPPDATA%\rust-explorer`).
+    /// Production HKCU paths (`Winlogon`, `Software\Classes`, `%LOCALAPPDATA%\oxiplorer`).
     #[must_use]
     pub fn production_defaults() -> Self {
         let recovery_dir = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."))
-            .join("rust-explorer");
+            .join("oxiplorer");
         Self {
             winlogon_subkey: r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon".to_string(),
             classes_prefix: r"Software\Classes".to_string(),
@@ -127,9 +127,10 @@ pub fn unset_default_explorer(paths: &ShellRegistryPaths) -> Win32Result<()> {
     for class in FOLDER_CLASSES {
         let open_cmd_key = format!(r"{}\{class}\shell\open\command", paths.classes_prefix);
         let is_ours = read_hkcu_sz(&open_cmd_key, MANAGED_MARKER).as_deref() == Some("1")
-            || read_hkcu_sz(&open_cmd_key, "")
-                .as_deref()
-                .is_some_and(|v| v.to_ascii_lowercase().contains("rexplorer"));
+            || read_hkcu_sz(&open_cmd_key, "").as_deref().is_some_and(|v| {
+                let lower = v.to_ascii_lowercase();
+                lower.contains("oxiplorer") || lower.contains("rexplorer")
+            });
         if is_ours {
             let open_key = format!(r"{}\{class}\shell\open", paths.classes_prefix);
             delete_hkcu_tree(&open_key)?;
@@ -148,9 +149,10 @@ pub fn query_shell_status(paths: &ShellRegistryPaths) -> Win32Result<ShellSwitch
     let is_default_explorer = FOLDER_CLASSES.iter().all(|class| {
         let open_cmd_key = format!(r"{}\{class}\shell\open\command", paths.classes_prefix);
         read_hkcu_sz(&open_cmd_key, MANAGED_MARKER).as_deref() == Some("1")
-            || read_hkcu_sz(&open_cmd_key, "")
-                .as_deref()
-                .is_some_and(|v| v.to_ascii_lowercase().contains("rexplorer"))
+            || read_hkcu_sz(&open_cmd_key, "").as_deref().is_some_and(|v| {
+                let lower = v.to_ascii_lowercase();
+                lower.contains("oxiplorer") || lower.contains("rexplorer")
+            })
     });
 
     Ok(ShellSwitchStatus {

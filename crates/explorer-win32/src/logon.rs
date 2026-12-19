@@ -157,7 +157,7 @@ pub fn collect_startup_items_from_subkey(
 ///
 /// Returns the number of startup items launched (0 if already completed earlier in this session).
 pub fn run_logon_startup_once() -> usize {
-    let guard_name = to_wide(r"Local\RexplorerStartupCompleted");
+    let guard_name = to_wide(r"Local\OxiPlorerStartupCompleted");
     // SAFETY: Creates/opens named session event to prevent duplicate startup launches on restart.
     let Ok(evt) = (unsafe { CreateEventW(None, true, true, PCWSTR(guard_name.as_ptr())) }) else {
         return 0;

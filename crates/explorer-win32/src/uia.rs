@@ -29,7 +29,7 @@ impl UiaAnnouncer {
             return;
         };
         let display = BSTR::from(message);
-        let activity = BSTR::from("rexplorer");
+        let activity = BSTR::from("OxiPlorer");
         // SAFETY: `provider`, `display`, and `activity` are valid COM/BSTR values.
         let _ = unsafe {
             UiaRaiseNotificationEvent(

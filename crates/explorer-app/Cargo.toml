@@ -1,6 +1,6 @@
 [package]
 name = "explorer-app"
-description = "Native Rust Windows 11 + Classic File Explorer and Shell binary (rexplorer)"
+description = "OxiPlorer — Native Rust Windows 11 + Classic File Explorer and Shell binary"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 authors.workspace = true
 
 [[bin]]
-name = "rexplorer"
+name = "oxiplorer"
 path = "src/main.rs"
 
 [dependencies]

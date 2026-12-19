@@ -73,7 +73,7 @@ impl DesktopWindow {
     ) -> Win32Result<HWND> {
         init_common_controls();
         let class_name = if preview {
-            "RexplorerPreview_Desktop"
+            "OxiPlorerPreview_Desktop"
         } else {
             "Progman"
         };

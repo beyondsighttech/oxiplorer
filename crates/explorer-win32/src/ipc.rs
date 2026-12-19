@@ -52,9 +52,9 @@ pub fn pipe_name_for_current_user(preview: bool) -> String {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
     if preview {
-        format!(r"\\.\pipe\rexplorer-{sanitized}-preview")
+        format!(r"\\.\pipe\oxiplorer-{sanitized}-preview")
     } else {
-        format!(r"\\.\pipe\rexplorer-{sanitized}")
+        format!(r"\\.\pipe\oxiplorer-{sanitized}")
     }
 }
 

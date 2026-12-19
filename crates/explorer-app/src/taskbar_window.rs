@@ -119,7 +119,7 @@ impl TaskbarWindow {
         callbacks: TaskbarCallbacks,
     ) -> Win32Result<HWND> {
         let class_name = if preview {
-            "RexplorerPreview_TrayWnd"
+            "OxiPlorerPreview_TrayWnd"
         } else {
             "Shell_TrayWnd"
         };

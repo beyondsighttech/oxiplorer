@@ -3,10 +3,10 @@
   <assemblyIdentity
     version="0.1.0.0"
     processorArchitecture="amd64"
-    name="rexplorer"
+    name="OxiPlorer"
     type="win32"
   />
-  <description>rexplorer - Native Rust Windows Explorer</description>
+  <description>OxiPlorer - Native Rust Windows Explorer and Shell</description>
 
   <dependency>
     <dependentAssembly>

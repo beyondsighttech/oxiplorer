@@ -39,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::dialogs::confirm_destructive_action;
 
-const START_MENU_CLASS: &str = "RexplorerStartMenu";
+const START_MENU_CLASS: &str = "OxiPlorerStartMenu";
 const ID_START_SEARCH: usize = 5001;
 const ID_START_LIST: usize = 5002;
 const ID_START_POWER: usize = 5003;

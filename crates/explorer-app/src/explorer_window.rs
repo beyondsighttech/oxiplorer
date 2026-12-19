@@ -79,7 +79,7 @@ use crate::command_bar::{
 use crate::dialogs::{confirm_destructive_action, pick_folder_dialog};
 use crate::tab_bar::{TabBar, ID_BTN_CLOSE_TAB, ID_BTN_NEW_TAB, ID_TAB_CONTROL};
 
-pub const EXPLORER_WINDOW_CLASS: &str = "RexplorerMainWindow";
+pub const EXPLORER_WINDOW_CLASS: &str = "OxiPlorerMainWindow";
 
 const ID_TREE_NAV: usize = 2301;
 const ID_LIST_FILES: usize = 2302;
@@ -222,7 +222,7 @@ impl ExplorerWindow {
         init_app_dark_mode_menus(theme.dark_mode);
 
         let cls = to_wide(EXPLORER_WINDOW_CLASS);
-        let title = to_wide(&format!("{} - rexplorer", initial_location.display_title()));
+        let title = to_wide(&format!("{} - OxiPlorer", initial_location.display_title()));
 
         // SAFETY: Registered class name and NUL-terminated UTF-16 title.
         let hwnd = unsafe {
@@ -453,7 +453,7 @@ impl ExplorerWindow {
 
     fn update_title_and_chrome(&self) {
         let loc = &self.tabs.active().location;
-        let title = to_wide(&format!("{} - rexplorer", loc.display_title()));
+        let title = to_wide(&format!("{} - OxiPlorer", loc.display_title()));
         // SAFETY: Valid window handle and NUL-terminated UTF-16 title.
         let _ = unsafe { SetWindowTextW(self.hwnd, PCWSTR(title.as_ptr())) };
         self.address_bar.set_address_text(&loc.address_text());

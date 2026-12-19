@@ -152,13 +152,13 @@ impl AppConfig {
         self.run_mru.truncate(25);
     }
 
-    /// Returns the default `%APPDATA%\rust-explorer\config.json` path.
+    /// Returns the default `%APPDATA%\oxiplorer\config.json` path.
     #[must_use]
     pub fn default_config_path() -> PathBuf {
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("."));
-        base.join("rust-explorer").join("config.json")
+        base.join("oxiplorer").join("config.json")
     }
 }

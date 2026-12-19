@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SETFONT, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
-const RUN_DIALOG_CLASS: &str = "RexplorerRunDialog";
+const RUN_DIALOG_CLASS: &str = "OxiPlorerRunDialog";
 const ID_COMBO_CMD: usize = 4001;
 const ID_CHECK_ADMIN: usize = 4002;
 const ID_BTN_OK: usize = 4003;

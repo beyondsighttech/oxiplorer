@@ -1,8 +1,8 @@
-# rexplorer
+# OxiPlorer
 
 **A fast, screen-reader-first, clean-room Rust rewrite of Windows File Explorer and the Windows Desktop Shell.**
 
-`rexplorer` is built directly on native Windows Win32, ComCtl32 v6, COM, Shell, DWM, WIC, Core Audio, and UI Automation APIs (`windows` crate 0.58) with zero WebView, Electron, or XAML overhead. It is engineered from the ground up so folders with **1,000,000+ files** open, scroll, sort, filter, and announce to screen readers without hanging the UI thread.
+`OxiPlorer` (`oxiplorer.exe`) is built directly on native Windows Win32, ComCtl32 v6, COM, Shell, DWM, WIC, Core Audio, and UI Automation APIs (`windows` crate 0.58) with zero WebView, Electron, or XAML overhead. It is engineered from the ground up so folders with **1,000,000+ files** open, scroll, sort, filter, and announce to screen readers without hanging the UI thread.
 
 ---
 
@@ -22,7 +22,7 @@
 - **High Contrast & Theme Fidelity**: Automatically adapts to Windows 11 Light/Dark/Mica themes while disabling custom chrome whenever Windows High Contrast (`SPI_GETHIGHCONTRAST`) is active.
 
 ### Win 11 + Classic File Explorer
-- **Tabbed Browsing** with per-tab Back/Forward/Up history, single-instance named-pipe IPC (`rexplorer <path>` opens a new tab; `--new-window` opens a fresh window), and `/select,"<path>"` support.
+- **Tabbed Browsing** with per-tab Back/Forward/Up history, single-instance named-pipe IPC (`oxiplorer <path>` opens a new tab; `--new-window` opens a fresh window), and `/select,"<path>"` support.
 - **Immediate Full Classic Right-Click Menus**: Full native Windows `IContextMenu` / `IContextMenu2` / `IContextMenu3` shell extensions on first right-click or `Shift+F10` / `Menu` key — no "Show more options" detour.
 - **Complete File Operations**: Native `IFileOperation` copy/move/delete/rename with progress dialogs and Recycle Bin (`$I`/`$R` parser + Restore), multi-level Undo/Redo (`Ctrl+Z` / `Ctrl+Y`), built-in ZIP compress/extract with Zip-Slip path traversal protection, inline stem-selected rename (`F2`), Properties (`Alt+Enter`), clipboard `CF_HDROP`, OLE Drag & Drop, and network share mapping.
 
@@ -39,7 +39,7 @@
 ## Architecture
 
 ```text
-rexplorer (Cargo workspace)
+oxiplorer (Cargo workspace)
 ├── crates/explorer-core   # Pure Rust 1M+ engine: EntryStore SoA, rayon sort/filter,
 │                          # SelectionSet, zero-alloc UTF-16 formatters, async FS enum,
 │                          # overlapped watcher, recursive search, tabs, Undo/Redo, ZIP,
@@ -49,7 +49,7 @@ rexplorer (Cargo workspace)
 │                          # IGridProvider override, NavTreeView, classic IContextMenu,
 │                          # IFileOperation, clipboard/OLE DnD, UWP AppsFolder, Core Audio/
 │                          # Network/Battery sensors, WIC wallpaper, logon bootstrap, HKCU switcher
-└── crates/explorer-app    # `rexplorer.exe` binary: Tabbed ExplorerWindow, DesktopWindow,
+└── crates/explorer-app    # `oxiplorer.exe` binary: Tabbed ExplorerWindow, DesktopWindow,
                            # TaskbarWindow (Standard/Uncluttered), StartMenuWindow (Win 11 /
                            # Classic Win 7), RunDialog, QuickLink (Win+X), ShellSession, UIA tests
 ```
@@ -85,7 +85,7 @@ All code is a 100% clean-room MIT-licensed Rust implementation over public Windo
 | Shortcut | Action |
 |---|---|
 | `Win` / `Ctrl+Esc` | Toggle Start Menu (Windows 11 or Classic Windows 7 style) |
-| `Win+E` | Open `rexplorer` File Explorer |
+| `Win+E` | Open `oxiplorer` File Explorer |
 | `Win+R` | Open Run dialog |
 | `Win+D` / `Win+M` | Toggle Show Desktop |
 | `Win+T` / `Win+B` | Focus Taskbar strip / Focus System Tray |
@@ -99,7 +99,7 @@ All code is a 100% clean-room MIT-licensed Rust implementation over public Windo
 Requires Rust `1.80+` on Windows 10/11 (`x86_64-pc-windows-msvc`).
 
 ```powershell
-# Build release binary (target\release\rexplorer.exe)
+# Build release binary (target\release\oxiplorer.exe)
 cargo build --release
 
 # Run formatting, Clippy (strict -D warnings), and full workspace unit/integration tests
@@ -123,37 +123,37 @@ cargo test -p explorer-core --release --test fs_integration stress_real_disk_1m 
 
 ### 1. Standalone File Explorer
 ```powershell
-.\target\release\rexplorer.exe
-.\target\release\rexplorer.exe C:\Windows
-.\target\release\rexplorer.exe /select,"C:\Windows\notepad.exe"
-.\target\release\rexplorer.exe --new-window --synthetic-1m
+.\target\release\oxiplorer.exe
+.\target\release\oxiplorer.exe C:\Windows
+.\target\release\oxiplorer.exe /select,"C:\Windows\notepad.exe"
+.\target\release\oxiplorer.exe --new-window --synthetic-1m
 ```
 
 ### 2. Safe Side-by-Side Shell Preview (Recommended First)
 Test Desktop, Taskbar, System Tray, Win 11 / Classic Win 7 Start Menu, Uncluttered Taskbar, Run, and Win+X **without touching the registry or stopping Windows `explorer.exe`**:
 
 ```powershell
-.\target\release\rexplorer.exe --shell --preview
+.\target\release\oxiplorer.exe --shell --preview
 ```
 
 ### 3. Install / Rollback as Per-User Windows Shell (`HKCU` Only)
 ```powershell
 # Check current shell registration status
-.\target\release\rexplorer.exe --shell-status
+.\target\release\oxiplorer.exe --shell-status
 
-# Install rexplorer as your per-user Windows shell (writes recovery scripts first)
-.\target\release\rexplorer.exe --shell-install
+# Install oxiplorer as your per-user Windows shell (writes recovery scripts first)
+.\target\release\oxiplorer.exe --shell-install
 
-# Optional: also make rexplorer the default handler for folders/drives
-.\target\release\rexplorer.exe --set-default-explorer
+# Optional: also make oxiplorer the default handler for folders/drives
+.\target\release\oxiplorer.exe --set-default-explorer
 
 # Instant rollback at any time (restores Windows shell & restarts C:\Windows\explorer.exe)
-.\target\release\rexplorer.exe --restore-windows-shell
-.\target\release\rexplorer.exe --unset-default-explorer
+.\target\release\oxiplorer.exe --restore-windows-shell
+.\target\release\oxiplorer.exe --unset-default-explorer
 ```
 
-Before writing `HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell`, `--shell-install` automatically generates two standalone recovery files in `%LOCALAPPDATA%\rust-explorer\`:
-- `restore-windows-explorer.bat` — double-click or run from `Ctrl+Shift+Esc` -> Task Manager -> Run new task to restore stock `explorer.exe` even if `rexplorer.exe` is moved or deleted.
+Before writing `HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell`, `--shell-install` automatically generates two standalone recovery files in `%LOCALAPPDATA%\oxiplorer\`:
+- `restore-windows-explorer.bat` — double-click or run from `Ctrl+Shift+Esc` -> Task Manager -> Run new task to restore stock `explorer.exe` even if `oxiplorer.exe` is moved or deleted.
 - `restore-windows-explorer.reg` — standard Registry Editor rollback file.
 
 ---
