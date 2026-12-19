@@ -173,12 +173,15 @@ fn wait_grid_row_count(
                 Err(e) => format!("CurrentRowCount err={e:?}"),
             },
             Err(e) => {
+                // SAFETY: Diagnostic UIA property queries on live `list_el`.
                 let nat = unsafe { list_el.CurrentNativeWindowHandle() }
                     .map(|h| h.0 as usize)
                     .unwrap_or(0);
+                // SAFETY: Read-only UIA pattern availability query.
                 let g = unsafe {
                     list_el.GetCurrentPropertyValue(UIA_IsGridPatternAvailablePropertyId)
                 };
+                // SAFETY: Read-only UIA pattern availability query.
                 let s = unsafe {
                     list_el.GetCurrentPropertyValue(UIA_IsSelectionPatternAvailablePropertyId)
                 };
@@ -309,6 +312,7 @@ fn test_uia_empty_folder_and_1m_virtual_rows_no_hang() {
         "RexplorerMainWindow",
         Duration::from_secs(10),
     );
+    // SAFETY: Wraps live empty-folder Explorer HWND in a UIA element.
     let empty_root = unsafe { uia.ElementFromHandle(empty_hwnd) }.expect("ElementFromHandle");
     let empty_list = direct_children_info(&uia, &empty_root)
         .into_iter()
@@ -327,6 +331,7 @@ fn test_uia_empty_folder_and_1m_virtual_rows_no_hang() {
         "RexplorerMainWindow",
         Duration::from_secs(10),
     );
+    // SAFETY: Wraps live 1M-row Explorer HWND in a UIA element.
     let big_root = unsafe { uia.ElementFromHandle(big_hwnd) }.expect("ElementFromHandle 1M");
     let big_list = direct_children_info(&uia, &big_root)
         .into_iter()

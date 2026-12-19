@@ -88,14 +88,18 @@ pub fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> CliCommand {
                 i += 1;
                 continue;
             }
-            "shell-install" => return CliCommand::ShellInstall,
-            "shell-uninstall" => return CliCommand::ShellUninstall,
-            "shell-status" => return CliCommand::ShellStatus,
+            "shell-install" | "--shell-install" => return CliCommand::ShellInstall,
+            "shell-uninstall" | "--shell-uninstall" => return CliCommand::ShellUninstall,
+            "shell-status" | "--shell-status" => return CliCommand::ShellStatus,
             "--restore-windows-shell" | "restore-windows-shell" => {
                 return CliCommand::RestoreWindowsShell;
             }
-            "set-default-explorer" => return CliCommand::SetDefaultExplorer,
-            "unset-default-explorer" => return CliCommand::UnsetDefaultExplorer,
+            "set-default-explorer" | "--set-default-explorer" => {
+                return CliCommand::SetDefaultExplorer;
+            }
+            "unset-default-explorer" | "--unset-default-explorer" => {
+                return CliCommand::UnsetDefaultExplorer;
+            }
             "/e" | "/e," | "/separate" => {
                 i += 1;
                 continue;

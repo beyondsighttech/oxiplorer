@@ -168,6 +168,27 @@ fn test_cli_parse_select_quotes_commas_and_clsid_delegation() {
     let set_def = parse_cli_args(["rexplorer.exe", "set-default-explorer"].map(String::from));
     assert_eq!(set_def, CliCommand::SetDefaultExplorer);
 
+    assert_eq!(
+        parse_cli_args(["rexplorer.exe", "--shell-install"].map(String::from)),
+        CliCommand::ShellInstall
+    );
+    assert_eq!(
+        parse_cli_args(["rexplorer.exe", "--shell-uninstall"].map(String::from)),
+        CliCommand::ShellUninstall
+    );
+    assert_eq!(
+        parse_cli_args(["rexplorer.exe", "--shell-status"].map(String::from)),
+        CliCommand::ShellStatus
+    );
+    assert_eq!(
+        parse_cli_args(["rexplorer.exe", "--set-default-explorer"].map(String::from)),
+        CliCommand::SetDefaultExplorer
+    );
+    assert_eq!(
+        parse_cli_args(["rexplorer.exe", "--unset-default-explorer"].map(String::from)),
+        CliCommand::UnsetDefaultExplorer
+    );
+
     let synth =
         parse_cli_args(["rexplorer.exe", "--new-window", "--synthetic-1m"].map(String::from));
     assert_eq!(

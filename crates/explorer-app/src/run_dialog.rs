@@ -215,27 +215,27 @@ impl RunDialog {
             let _ = SetFocus(combo);
         }
 
-        let state = Box::new(Self {
+        let state = Rc::new(RefCell::new(Self {
             hwnd,
             font,
             combo,
             admin_check,
             config,
-        });
-        // SAFETY: Stores owned `RunDialog` pointer in `GWLP_USERDATA`; reclaimed in `WM_NCDESTROY`.
+        }));
+        // SAFETY: Stores owned `Rc<RefCell<RunDialog>>` in `GWLP_USERDATA`; reclaimed in `WM_NCDESTROY`.
         unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(state) as isize);
         }
         ACTIVE_RUN_HWND.with(|c| *c.borrow_mut() = Some(hwnd));
     }
 
-    fn execute_command(&self) {
+    fn take_command_to_execute(&self) -> Option<(HWND, String, Option<String>, bool)> {
         let mut buf = [0u16; 1024];
         // SAFETY: Reads command text from owned ComboBox.
         let len = unsafe { GetWindowTextW(self.combo, &mut buf) } as usize;
         let cmd = from_wide(&buf[..len.min(buf.len())]).trim().to_string();
         if cmd.is_empty() {
-            return;
+            return None;
         }
         // SAFETY: Queries checkbox state.
         let run_admin =
@@ -248,34 +248,61 @@ impl RunDialog {
         }
 
         let (program, args) = split_command_and_args(&cmd);
-        let verb = run_admin.then_some("runas");
-        let _ = shell_execute(self.hwnd, Path::new(&program), verb, args.as_deref());
-        // SAFETY: Closes dialog after launching command.
-        let _ = unsafe { DestroyWindow(self.hwnd) };
+        Some((self.hwnd, program, args, run_admin))
     }
+}
 
-    fn browse_for_program(&self) {
-        let mut file_buf = [0u16; 512];
-        let filter =
-            to_wide("Programs (*.exe;*.bat;*.cmd)\0*.exe;*.bat;*.cmd\0All Files (*.*)\0*.*\0\0");
-        let mut ofn = OPENFILENAMEW {
-            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-            hwndOwner: self.hwnd,
-            lpstrFilter: PCWSTR(filter.as_ptr()),
-            lpstrFile: PWSTR(file_buf.as_mut_ptr()),
-            nMaxFile: file_buf.len() as u32,
-            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST,
-            ..OPENFILENAMEW::default()
-        };
-        // SAFETY: Standard Win32 `GetOpenFileNameW` modal file picker.
-        if unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
-            let chosen = from_wide(&file_buf);
-            if !chosen.is_empty() {
-                let wide = to_wide(&chosen);
-                // SAFETY: Updates ComboBox text with picked executable path.
-                let _ = unsafe { SetWindowTextW(self.combo, PCWSTR(wide.as_ptr())) };
-            }
+fn execute_run_command(state: &Rc<RefCell<RunDialog>>) {
+    let maybe = state
+        .try_borrow()
+        .ok()
+        .and_then(|d| d.take_command_to_execute());
+    if let Some((hwnd, program, args, run_admin)) = maybe {
+        let verb = run_admin.then_some("runas");
+        let _ = shell_execute(hwnd, Path::new(&program), verb, args.as_deref());
+        // SAFETY: Closes dialog after launching command; no `RefCell` borrow is held.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+}
+
+fn browse_for_program_modal(state: &Rc<RefCell<RunDialog>>) {
+    let Ok((hwnd, combo)) = state.try_borrow().map(|d| (d.hwnd, d.combo)) else {
+        return;
+    };
+    let mut file_buf = [0u16; 512];
+    let filter =
+        to_wide("Programs (*.exe;*.bat;*.cmd)\0*.exe;*.bat;*.cmd\0All Files (*.*)\0*.*\0\0");
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST,
+        ..OPENFILENAMEW::default()
+    };
+    // SAFETY: Standard Win32 `GetOpenFileNameW` modal file picker; no `RefCell` borrow held.
+    if unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
+        let chosen = from_wide(&file_buf);
+        if !chosen.is_empty() {
+            let wide = to_wide(&chosen);
+            // SAFETY: Updates ComboBox text with picked executable path.
+            let _ = unsafe { SetWindowTextW(combo, PCWSTR(wide.as_ptr())) };
         }
+    }
+}
+
+fn clone_run_state(hwnd: HWND) -> Option<Rc<RefCell<RunDialog>>> {
+    // SAFETY: Reads `Rc<RefCell<RunDialog>>` raw pointer from `GWLP_USERDATA`.
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if raw == 0 {
+        return None;
+    }
+    let ptr = raw as *const RefCell<RunDialog>;
+    // SAFETY: Increments strong count so `WM_NCDESTROY` cannot free state while this frame runs.
+    unsafe {
+        Rc::increment_strong_count(ptr);
+        Some(Rc::from_raw(ptr))
     }
 }
 
@@ -287,6 +314,7 @@ pub fn handle_run_dialog_key(msg: &MSG) -> bool {
     let Some(dlg_hwnd) = ACTIVE_RUN_HWND.with(|c| *c.borrow()) else {
         return false;
     };
+    // SAFETY: Checks whether the focused message target is a child of our live Run dialog.
     let belongs = msg.hwnd == dlg_hwnd || unsafe { IsChild(dlg_hwnd, msg.hwnd) }.as_bool();
     if !belongs {
         return false;
@@ -298,11 +326,8 @@ pub fn handle_run_dialog_key(msg: &MSG) -> bool {
         return true;
     }
     if vk == VK_RETURN.0 {
-        // SAFETY: Retrieves live `RunDialog` pointer stored on `dlg_hwnd`.
-        let raw = unsafe { GetWindowLongPtrW(dlg_hwnd, GWLP_USERDATA) };
-        if raw != 0 {
-            let dlg = unsafe { &*(raw as *const RunDialog) };
-            dlg.execute_command();
+        if let Some(state_rc) = clone_run_state(dlg_hwnd) {
+            execute_run_command(&state_rc);
             return true;
         }
     }
@@ -334,38 +359,39 @@ unsafe extern "system" fn run_dialog_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: Retrieves owned `RunDialog` pointer from `GWLP_USERDATA`.
-    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
-    if raw != 0 {
-        // SAFETY: Live until `WM_NCDESTROY`.
-        let dlg = unsafe { &*(raw as *const RunDialog) };
+    if msg == WM_NCDESTROY {
+        ACTIVE_RUN_HWND.with(|c| *c.borrow_mut() = None);
+        // SAFETY: Reclaims owned `Rc<RefCell<RunDialog>>` from `GWLP_USERDATA` exactly once.
+        let raw = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+        if raw != 0 {
+            // SAFETY: Matches `Rc::into_raw` stored in `RunDialog::show`.
+            let rc = unsafe { Rc::from_raw(raw as *const RefCell<RunDialog>) };
+            if let Ok(dlg) = rc.try_borrow() {
+                delete_font(dlg.font);
+            }
+            drop(rc);
+        }
+        return LRESULT(0);
+    }
+
+    if let Some(state_rc) = clone_run_state(hwnd) {
         match msg {
             WM_COMMAND => {
                 let id = wparam.0 & 0xFFFF;
                 match id {
-                    ID_BTN_OK => dlg.execute_command(),
+                    ID_BTN_OK => execute_run_command(&state_rc),
                     ID_BTN_CANCEL => {
-                        // SAFETY: Destroys Run dialog.
+                        // SAFETY: Destroys Run dialog; no `RefCell` borrow held.
                         let _ = unsafe { DestroyWindow(hwnd) };
                     }
-                    ID_BTN_BROWSE => dlg.browse_for_program(),
+                    ID_BTN_BROWSE => browse_for_program_modal(&state_rc),
                     _ => {}
                 }
                 return LRESULT(0);
             }
             WM_CLOSE => {
-                // SAFETY: Destroys Run dialog.
+                // SAFETY: Destroys Run dialog; no `RefCell` borrow held.
                 let _ = unsafe { DestroyWindow(hwnd) };
-                return LRESULT(0);
-            }
-            WM_NCDESTROY => {
-                ACTIVE_RUN_HWND.with(|c| *c.borrow_mut() = None);
-                delete_font(dlg.font);
-                // SAFETY: Reclaims owned `RunDialog` allocation exactly once.
-                unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    drop(Box::from_raw(raw as *mut RunDialog));
-                }
                 return LRESULT(0);
             }
             _ => {}

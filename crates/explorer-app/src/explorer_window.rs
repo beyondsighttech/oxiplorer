@@ -92,6 +92,21 @@ const WM_APP_ICON_READY: u32 = WM_APP + 4;
 const WM_APP_OP_DONE: u32 = WM_APP + 5;
 const WM_APP_OPEN_TAB: u32 = WM_APP + 6;
 const WM_APP_DROP_FILES: u32 = WM_APP + 7;
+const WM_APP_SORT_DONE: u32 = WM_APP + 8;
+
+struct SortCompletion {
+    gen: u64,
+    view: DirectoryView,
+    is_search: bool,
+}
+
+enum DeferredExplorerAction {
+    ContextMenu(POINT),
+    SortMenu,
+    ViewMenu,
+    ConfirmPermanentDelete(Vec<PathBuf>),
+    UnzipPicker(PathBuf),
+}
 
 const CUSTOM_OPEN_NEW_TAB: u32 = 1;
 const CUSTOM_COPY_FULL_PATH: u32 = 2;
@@ -182,6 +197,9 @@ pub struct ExplorerWindow {
     op_tx: Sender<OpCompletion>,
     op_rx: Receiver<OpCompletion>,
     drop_rx: Receiver<DropPayload>,
+    sort_tx: Sender<SortCompletion>,
+    sort_rx: Receiver<SortCompletion>,
+    pending_action: Option<DeferredExplorerAction>,
 
     is_loading: bool,
     suppress_search_change: bool,
@@ -304,6 +322,7 @@ impl ExplorerWindow {
         let (search_tx, search_rx) = unbounded();
         let (op_tx, op_rx) = unbounded();
         let (drop_sender, drop_rx) = unbounded();
+        let (sort_tx, sort_rx) = unbounded();
 
         // Register OLE Drag-and-Drop on the virtual ListView.
         let _ = register_drop_target(
@@ -323,7 +342,7 @@ impl ExplorerWindow {
             }),
         );
 
-        let mut state = Box::new(Self {
+        let state = Self {
             hwnd,
             dpi,
             font,
@@ -357,24 +376,29 @@ impl ExplorerWindow {
             op_tx,
             op_rx,
             drop_rx,
+            sort_tx,
+            sort_rx,
+            pending_action: None,
             is_loading: false,
             suppress_search_change: false,
             editing_label: false,
-        });
+        };
+        let state = Rc::new(RefCell::new(state));
+        {
+            let mut s = state.borrow_mut();
+            s.layout_children();
+            let active_idx = s.tabs.active_index();
+            s.tab_bar.sync(s.tabs.tabs(), active_idx);
 
-        state.layout_children();
-        state
-            .tab_bar
-            .sync(state.tabs.tabs(), state.tabs.active_index());
-
-        if synthetic_1m {
-            state.load_synthetic_1m();
-        } else {
-            state.load_active_tab();
+            if synthetic_1m {
+                s.load_synthetic_1m();
+            } else {
+                s.load_active_tab();
+            }
         }
 
-        let ptr = Box::into_raw(state);
-        // SAFETY: Stores owned `ExplorerWindow` pointer in `GWLP_USERDATA`; reclaimed in `WM_NCDESTROY`.
+        let ptr = Rc::into_raw(state);
+        // SAFETY: Stores owned `Rc<RefCell<ExplorerWindow>>` in `GWLP_USERDATA`; reclaimed in `WM_NCDESTROY`.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
             let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -452,9 +476,10 @@ impl ExplorerWindow {
 
     fn update_status_summary(&self) {
         let count = self.view.visible_len();
-        let selected = self.list.selected_rows().len();
+        let selected = self.list.selected_count();
         let text = if self.is_loading {
-            format!("Loading... {count} items")
+            let loaded = count.max(self.store.len());
+            format!("Loading... {loaded} items")
         } else if count == 0 {
             "Empty folder (0 items)".to_string()
         } else if selected > 0 {
@@ -679,6 +704,73 @@ impl ExplorerWindow {
         UiaAnnouncer::announce(self.hwnd, &msg);
     }
 
+    fn spawn_background_sort(&mut self, is_search: bool) {
+        let store = Arc::new(std::mem::take(&mut self.store));
+        let gen = self.active_gen;
+        let sort_spec = self.tabs.active().sort;
+        let show_hidden = self.config.borrow().show_hidden;
+        let filter = self.view.filter().clone();
+        let tx = self.sort_tx.clone();
+        let wake = self.post_wake(WM_APP_SORT_DONE);
+        let _ = thread::Builder::new()
+            .name("rexplorer-sort".to_string())
+            .spawn(move || {
+                let mut view = DirectoryView::new(store);
+                view.set_show_hidden(show_hidden);
+                view.set_filter(filter);
+                view.set_sort(sort_spec);
+                let _ = tx.send(SortCompletion {
+                    gen,
+                    view,
+                    is_search,
+                });
+                wake();
+            });
+    }
+
+    fn drain_sort_completions(&mut self) {
+        let mut applied: Option<bool> = None;
+        while let Ok(done) = self.sort_rx.try_recv() {
+            if done.gen == self.active_gen {
+                self.view = done.view;
+                applied = Some(done.is_search);
+            }
+        }
+        let Some(is_search) = applied else {
+            return;
+        };
+        self.is_loading = false;
+        let count = self.view.visible_len();
+        self.list.set_item_count(count);
+        if !is_search {
+            let target_row = self
+                .tabs
+                .active_mut()
+                .pending_select
+                .take()
+                .and_then(|name| self.view.row_of_name(&name))
+                .unwrap_or(0);
+            if count > 0 {
+                self.list
+                    .set_focus_and_select(target_row.min(count - 1), true);
+            }
+            let folder_name = self.tabs.active().location.display_title();
+            let ann = if count == 0 {
+                format!("{folder_name}, Empty folder")
+            } else {
+                format!("{folder_name}, {count} items")
+            };
+            UiaAnnouncer::announce(self.hwnd, &ann);
+        } else {
+            UiaAnnouncer::announce(self.hwnd, &format!("Search finished, {count} results"));
+        }
+        self.update_status_summary();
+        // SAFETY: Repaints sorted virtual list rows cleanly.
+        unsafe {
+            let _ = InvalidateRect(self.list.hwnd(), None, false);
+        }
+    }
+
     fn drain_enum_events(&mut self) {
         let mut changed = false;
         let mut finished = false;
@@ -699,7 +791,6 @@ impl ExplorerWindow {
                     changed = true;
                 }
                 EnumEvent::Finished { gen, .. } if gen == self.active_gen => {
-                    self.is_loading = false;
                     finished = true;
                 }
                 EnumEvent::Error { gen, message } if gen == self.active_gen => {
@@ -710,11 +801,14 @@ impl ExplorerWindow {
             }
         }
 
-        if changed || finished {
-            self.view.set_store(Arc::new(self.store.clone()));
-            let count = self.view.visible_len();
-            self.list.set_item_count(count);
-            if finished {
+        if finished {
+            if self.store.len() <= 16_384 {
+                // Small folders sort in < 2 ms without thread spawn overhead or store cloning.
+                self.is_loading = false;
+                let store = Arc::new(std::mem::take(&mut self.store));
+                self.view.set_store(store);
+                let count = self.view.visible_len();
+                self.list.set_item_count(count);
                 let target_row = self
                     .tabs
                     .active_mut()
@@ -733,12 +827,19 @@ impl ExplorerWindow {
                     format!("{folder_name}, {count} items")
                 };
                 UiaAnnouncer::announce(self.hwnd, &ann);
+                self.update_status_summary();
+                // SAFETY: Repaints updated virtual list rows cleanly.
+                unsafe {
+                    let _ = InvalidateRect(self.list.hwnd(), None, false);
+                }
+            } else {
+                // Large folders sort off the UI thread with zero cloning of `EntryStore`.
+                self.spawn_background_sort(false);
+                self.update_status_summary();
             }
+        } else if changed {
+            // While streaming batches, only update the status bar count so the UI thread never stalls.
             self.update_status_summary();
-            // SAFETY: Repaints updated virtual list rows cleanly.
-            unsafe {
-                let _ = InvalidateRect(self.list.hwnd(), None, false);
-            }
         }
         if let Some(msg) = err_msg {
             self.set_status_text(&format!("Error: {msg}"));
@@ -765,24 +866,30 @@ impl ExplorerWindow {
                     changed = true;
                 }
                 SearchEvent::Finished { gen, .. } if gen == self.active_gen => {
-                    self.is_loading = false;
                     finished = true;
                 }
                 _ => {}
             }
         }
-        if changed || finished {
-            self.view.set_store(Arc::new(self.store.clone()));
-            let count = self.view.visible_len();
-            self.list.set_item_count(count);
-            self.update_status_summary();
-            if finished {
+        if finished {
+            if self.store.len() <= 16_384 {
+                self.is_loading = false;
+                let store = Arc::new(std::mem::take(&mut self.store));
+                self.view.set_store(store);
+                let count = self.view.visible_len();
+                self.list.set_item_count(count);
+                self.update_status_summary();
                 UiaAnnouncer::announce(self.hwnd, &format!("Search finished, {count} results"));
+                // SAFETY: Repaints updated search results.
+                unsafe {
+                    let _ = InvalidateRect(self.list.hwnd(), None, false);
+                }
+            } else {
+                self.spawn_background_sort(true);
+                self.update_status_summary();
             }
-            // SAFETY: Repaints updated search results.
-            unsafe {
-                let _ = InvalidateRect(self.list.hwnd(), None, false);
-            }
+        } else if changed {
+            self.update_status_summary();
         }
     }
 
@@ -1053,23 +1160,19 @@ impl ExplorerWindow {
         }
     }
 
-    fn do_delete(&self, permanent: bool) {
+    fn do_delete(&mut self, permanent: bool) {
         let paths = self.selected_full_paths();
         if paths.is_empty() {
             return;
         }
-        if permanent
-            && !confirm_destructive_action(
-                self.hwnd,
-                "Permanent Delete",
-                &format!(
-                    "Permanently delete {} selected item(s)? This cannot be undone.",
-                    paths.len()
-                ),
-            )
-        {
+        if permanent {
+            self.pending_action = Some(DeferredExplorerAction::ConfirmPermanentDelete(paths));
             return;
         }
+        self.spawn_delete_worker(paths, false);
+    }
+
+    fn spawn_delete_worker(&self, paths: Vec<PathBuf>, permanent: bool) {
         let owner_raw = self.hwnd.0 as isize;
         let tx = self.op_tx.clone();
         let wake = self.post_wake(WM_APP_OP_DONE);
@@ -1202,7 +1305,7 @@ impl ExplorerWindow {
             });
     }
 
-    fn do_unzip_selected(&self) {
+    fn do_unzip_selected(&mut self) {
         let paths = self.selected_full_paths();
         let Some(zip_path) = paths.into_iter().find(|p| {
             p.extension()
@@ -1211,9 +1314,10 @@ impl ExplorerWindow {
         }) else {
             return;
         };
-        let Some(dest_dir) = pick_folder_dialog(self.hwnd, "Extract ZIP archive to folder") else {
-            return;
-        };
+        self.pending_action = Some(DeferredExplorerAction::UnzipPicker(zip_path));
+    }
+
+    fn spawn_unzip_worker(&self, zip_path: PathBuf, dest_dir: PathBuf) {
         let tx = self.op_tx.clone();
         let wake = self.post_wake(WM_APP_OP_DONE);
         let _ = thread::Builder::new()
@@ -1280,207 +1384,6 @@ impl ExplorerWindow {
         }
     }
 
-    fn show_context_menu_at(&mut self, pt: POINT) {
-        let Some(dir) = self.current_dir() else {
-            return;
-        };
-        let names = self.selected_names();
-        let mut custom = Vec::new();
-        if names.len() == 1 && dir.join(&names[0]).is_dir() {
-            custom.push(CustomMenuAction {
-                id: CUSTOM_OPEN_NEW_TAB,
-                label: "Open in new tab".to_string(),
-            });
-        }
-        if !names.is_empty() {
-            custom.push(CustomMenuAction {
-                id: CUSTOM_COPY_FULL_PATH,
-                label: "Copy as path".to_string(),
-            });
-        }
-
-        if let Ok(result) = show_classic_context_menu(self.hwnd, &dir, &names, pt, &custom) {
-            match result {
-                ContextMenuResult::None | ContextMenuResult::ShellInvoked => {}
-                ContextMenuResult::Custom(CUSTOM_OPEN_NEW_TAB) => {
-                    if let Some(first) = names.first() {
-                        self.tabs.new_tab(Location::Path(dir.join(first)));
-                        self.load_active_tab();
-                    }
-                }
-                ContextMenuResult::Custom(CUSTOM_COPY_FULL_PATH) => {
-                    self.do_copy_paths_as_text();
-                }
-                ContextMenuResult::Custom(_) => {}
-                ContextMenuResult::InterceptedVerb(verb) => match verb.as_str() {
-                    "open" => self.activate_focused_item(),
-                    "delete" => self.do_delete(false),
-                    "rename" => {
-                        if let Some(row) = self.list.focused_row() {
-                            self.list.begin_inline_rename_stem(row);
-                        }
-                    }
-                    "cut" => self.do_copy_or_cut(DropEffect::Move),
-                    "copy" => self.do_copy_or_cut(DropEffect::Copy),
-                    "paste" => self.do_paste(),
-                    "properties" => {
-                        if let Some(first) = self.selected_full_paths().first() {
-                            let _ = show_properties_dialog(self.hwnd, first);
-                        }
-                    }
-                    _ => {}
-                },
-            }
-        }
-    }
-
-    fn show_sort_menu(&mut self) {
-        let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
-            return;
-        };
-        let cur = self.tabs.active().sort;
-        let cols = [
-            (1usize, "Name", SortColumn::Name),
-            (2, "Date modified", SortColumn::Modified),
-            (3, "Type", SortColumn::Type),
-            (4, "Size", SortColumn::Size),
-        ];
-        for (id, label, col) in cols {
-            let wide = to_wide(label);
-            let flag = if cur.column == col {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING | MF_UNCHECKED
-            };
-            // SAFETY: Appends menu item to owned popup menu.
-            let _ = unsafe { AppendMenuW(hmenu, flag, id, PCWSTR(wide.as_ptr())) };
-        }
-        // SAFETY: Appends separator and direction toggle to owned popup menu.
-        unsafe {
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            let asc_w = to_wide("Ascending");
-            let desc_w = to_wide("Descending");
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING
-                    | if cur.direction == SortDirection::Ascending {
-                        MF_CHECKED
-                    } else {
-                        MF_UNCHECKED
-                    },
-                10,
-                PCWSTR(asc_w.as_ptr()),
-            );
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING
-                    | if cur.direction == SortDirection::Descending {
-                        MF_CHECKED
-                    } else {
-                        MF_UNCHECKED
-                    },
-                11,
-                PCWSTR(desc_w.as_ptr()),
-            );
-        }
-
-        let mut pt = POINT::default();
-        // SAFETY: Queries cursor screen coordinates and shows modal popup menu.
-        let cmd = unsafe {
-            let _ = GetCursorPos(&mut pt);
-            let sel = TrackPopupMenuEx(
-                hmenu,
-                (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
-                pt.x,
-                pt.y,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(hmenu);
-            sel.0 as usize
-        };
-
-        let mut next = cur;
-        match cmd {
-            1 => next.column = SortColumn::Name,
-            2 => next.column = SortColumn::Modified,
-            3 => next.column = SortColumn::Type,
-            4 => next.column = SortColumn::Size,
-            10 => next.direction = SortDirection::Ascending,
-            11 => next.direction = SortDirection::Descending,
-            _ => return,
-        }
-        self.apply_sort(next);
-    }
-
-    fn show_view_menu(&mut self) {
-        let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
-            return;
-        };
-        let items = [
-            (1usize, "Details", self.view_mode == ViewMode::Details),
-            (2, "List", self.view_mode == ViewMode::List),
-            (3, "Small Icons", self.view_mode == ViewMode::SmallIcons),
-            (4, "Large Icons", self.view_mode == ViewMode::LargeIcons),
-        ];
-        for (id, label, checked) in items {
-            let wide = to_wide(label);
-            let flag = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
-            // SAFETY: Appends menu item to owned popup menu.
-            let _ = unsafe { AppendMenuW(hmenu, flag, id, PCWSTR(wide.as_ptr())) };
-        }
-        let show_hidden = self.config.borrow().show_hidden;
-        // SAFETY: Appends separator and Hidden files toggle.
-        unsafe {
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            let h_w = to_wide("Show hidden files (Ctrl+H)");
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING
-                    | if show_hidden {
-                        MF_CHECKED
-                    } else {
-                        MF_UNCHECKED
-                    },
-                10,
-                PCWSTR(h_w.as_ptr()),
-            );
-        }
-
-        let mut pt = POINT::default();
-        // SAFETY: Shows modal popup menu and destroys handle.
-        let cmd = unsafe {
-            let _ = GetCursorPos(&mut pt);
-            let sel = TrackPopupMenuEx(
-                hmenu,
-                (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
-                pt.x,
-                pt.y,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(hmenu);
-            sel.0 as usize
-        };
-
-        match cmd {
-            1 => self.set_view_mode(ViewMode::Details, "Details view"),
-            2 => self.set_view_mode(ViewMode::List, "List view"),
-            3 => self.set_view_mode(ViewMode::SmallIcons, "Small icons view"),
-            4 => self.set_view_mode(ViewMode::LargeIcons, "Large icons view"),
-            10 => self.toggle_hidden_files(),
-            _ => {}
-        }
-    }
-
-    fn set_view_mode(&mut self, mode: ViewMode, label: &str) {
-        self.view_mode = mode;
-        self.list.set_view_mode(mode);
-        self.config.borrow_mut().view_mode = mode;
-        let _ = self.config.borrow().save(&AppConfig::default_config_path());
-        UiaAnnouncer::announce(self.hwnd, label);
-    }
-
     fn toggle_hidden_files(&mut self) {
         let next = !self.config.borrow().show_hidden;
         self.config.borrow_mut().show_hidden = next;
@@ -1504,8 +1407,18 @@ impl ExplorerWindow {
 
     fn apply_sort(&mut self, spec: SortSpec) {
         self.tabs.active_mut().sort = spec;
+        // Sync Win32 ListView focus into `DirectoryView` so focus stays anchored to the same item.
+        if let Some(focused) = self.list.focused_row() {
+            self.view.selection_mut().set_caret(Some(focused));
+        }
         self.view.set_sort(spec);
-        self.list.set_item_count(self.view.visible_len());
+        let count = self.view.visible_len();
+        self.list.set_item_count(count);
+        if let Some(new_row) = self.view.selection().caret() {
+            if new_row < count {
+                self.list.set_focus_and_select(new_row, true);
+            }
+        }
         // SAFETY: Repaints re-sorted ListView rows.
         unsafe {
             let _ = InvalidateRect(self.list.hwnd(), None, false);
@@ -1764,7 +1677,7 @@ impl ExplorerWindow {
             }
             if vk == VK_APPS.0 || (shift && vk == VK_F10.0) {
                 let pt = self.focused_item_screen_point();
-                self.show_context_menu_at(pt);
+                self.pending_action = Some(DeferredExplorerAction::ContextMenu(pt));
                 return true;
             }
         }
@@ -1839,8 +1752,12 @@ impl ExplorerWindow {
                 }
             }
             ID_CMD_DELETE => self.do_delete(false),
-            ID_CMD_SORT => self.show_sort_menu(),
-            ID_CMD_VIEW => self.show_view_menu(),
+            ID_CMD_SORT => {
+                self.pending_action = Some(DeferredExplorerAction::SortMenu);
+            }
+            ID_CMD_VIEW => {
+                self.pending_action = Some(DeferredExplorerAction::ViewMenu);
+            }
             ID_CMD_ZIP => self.do_zip_selected(),
             ID_CMD_UNZIP => self.do_unzip_selected(),
             ID_CMD_RECYCLE_RESTORE => self.restore_selected_recycled(),
@@ -1946,7 +1863,7 @@ impl ExplorerWindow {
                     let _ = unsafe {
                         windows::Win32::Graphics::Gdi::ClientToScreen(self.list.hwnd(), &mut pt)
                     };
-                    self.show_context_menu_at(pt);
+                    self.pending_action = Some(DeferredExplorerAction::ContextMenu(pt));
                     return LRESULT(0);
                 }
                 _ => {}
@@ -2024,6 +1941,294 @@ impl ExplorerWindow {
     }
 }
 
+fn clone_explorer_state(hwnd: HWND) -> Option<Rc<RefCell<ExplorerWindow>>> {
+    // SAFETY: Reads `Rc<RefCell<ExplorerWindow>>` raw pointer from `GWLP_USERDATA`.
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if raw == 0 {
+        return None;
+    }
+    let ptr = raw as *const RefCell<ExplorerWindow>;
+    // SAFETY: Increments strong count so `WM_NCDESTROY` cannot free state while this frame runs.
+    unsafe {
+        Rc::increment_strong_count(ptr);
+        Some(Rc::from_raw(ptr))
+    }
+}
+
+fn run_deferred_explorer_action(state_rc: &Rc<RefCell<ExplorerWindow>>) {
+    let action = state_rc
+        .try_borrow_mut()
+        .ok()
+        .and_then(|mut w| w.pending_action.take());
+    let Some(action) = action else {
+        return;
+    };
+    match action {
+        DeferredExplorerAction::ContextMenu(pt) => {
+            let ctx = state_rc.try_borrow().ok().and_then(|w| {
+                let dir = w.current_dir()?;
+                let names = w.selected_names();
+                Some((w.hwnd, dir, names))
+            });
+            let Some((hwnd, dir, names)) = ctx else {
+                return;
+            };
+            let mut custom = Vec::new();
+            if names.len() == 1 && dir.join(&names[0]).is_dir() {
+                custom.push(CustomMenuAction {
+                    id: CUSTOM_OPEN_NEW_TAB,
+                    label: "Open in new tab".to_string(),
+                });
+            }
+            if !names.is_empty() {
+                custom.push(CustomMenuAction {
+                    id: CUSTOM_COPY_FULL_PATH,
+                    label: "Copy as path".to_string(),
+                });
+            }
+            // Modal menu runs with NO `RefCell` borrow held.
+            if let Ok(result) = show_classic_context_menu(hwnd, &dir, &names, pt, &custom) {
+                if let Ok(mut w) = state_rc.try_borrow_mut() {
+                    match result {
+                        ContextMenuResult::None | ContextMenuResult::ShellInvoked => {}
+                        ContextMenuResult::Custom(CUSTOM_OPEN_NEW_TAB) => {
+                            if let Some(first) = names.first() {
+                                w.tabs.new_tab(Location::Path(dir.join(first)));
+                                w.load_active_tab();
+                            }
+                        }
+                        ContextMenuResult::Custom(CUSTOM_COPY_FULL_PATH) => {
+                            w.do_copy_paths_as_text();
+                        }
+                        ContextMenuResult::Custom(_) => {}
+                        ContextMenuResult::InterceptedVerb(verb) => match verb.as_str() {
+                            "open" => w.activate_focused_item(),
+                            "delete" => w.do_delete(false),
+                            "rename" => {
+                                if let Some(row) = w.list.focused_row() {
+                                    w.list.begin_inline_rename_stem(row);
+                                }
+                            }
+                            "cut" => w.do_copy_or_cut(DropEffect::Move),
+                            "copy" => w.do_copy_or_cut(DropEffect::Copy),
+                            "paste" => w.do_paste(),
+                            "properties" => {
+                                if let Some(first) = w.selected_full_paths().first() {
+                                    let _ = show_properties_dialog(w.hwnd, first);
+                                }
+                            }
+                            _ => {}
+                        },
+                    }
+                }
+            }
+        }
+        DeferredExplorerAction::SortMenu => {
+            let Ok((hwnd, cur)) = state_rc
+                .try_borrow()
+                .map(|w| (w.hwnd, w.tabs.active().sort))
+            else {
+                return;
+            };
+            if let Some(next) = show_sort_menu_modal(hwnd, cur) {
+                if let Ok(mut w) = state_rc.try_borrow_mut() {
+                    w.apply_sort(next);
+                }
+            }
+        }
+        DeferredExplorerAction::ViewMenu => {
+            let Ok((hwnd, view_mode, show_hidden)) = state_rc
+                .try_borrow()
+                .map(|w| (w.hwnd, w.view_mode, w.config.borrow().show_hidden))
+            else {
+                return;
+            };
+            if let Some(cmd) = show_view_menu_modal(hwnd, view_mode, show_hidden) {
+                if let Ok(mut w) = state_rc.try_borrow_mut() {
+                    match cmd {
+                        1..=4 => {
+                            let next = match cmd {
+                                1 => ViewMode::Details,
+                                2 => ViewMode::List,
+                                3 => ViewMode::SmallIcons,
+                                _ => ViewMode::LargeIcons,
+                            };
+                            w.view_mode = next;
+                            w.list.set_view_mode(next);
+                            {
+                                let mut cfg = w.config.borrow_mut();
+                                cfg.view_mode = next;
+                                let _ = cfg.save(&AppConfig::default_config_path());
+                            }
+                            UiaAnnouncer::announce(w.hwnd, &format!("View changed to {next:?}"));
+                        }
+                        10 => w.toggle_hidden_files(),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        DeferredExplorerAction::ConfirmPermanentDelete(paths) => {
+            let Ok(hwnd) = state_rc.try_borrow().map(|w| w.hwnd) else {
+                return;
+            };
+            if confirm_destructive_action(
+                hwnd,
+                "Permanent Delete",
+                &format!(
+                    "Permanently delete {} selected item(s)? This cannot be undone.",
+                    paths.len()
+                ),
+            ) {
+                if let Ok(w) = state_rc.try_borrow() {
+                    w.spawn_delete_worker(paths, true);
+                }
+            }
+        }
+        DeferredExplorerAction::UnzipPicker(zip_path) => {
+            let Ok(hwnd) = state_rc.try_borrow().map(|w| w.hwnd) else {
+                return;
+            };
+            if let Some(dest_dir) = pick_folder_dialog(hwnd, "Extract ZIP archive to folder") {
+                if let Ok(w) = state_rc.try_borrow() {
+                    w.spawn_unzip_worker(zip_path, dest_dir);
+                }
+            }
+        }
+    }
+}
+
+fn show_sort_menu_modal(hwnd: HWND, cur: SortSpec) -> Option<SortSpec> {
+    // SAFETY: Creates temporary popup menu destroyed below.
+    let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
+        return None;
+    };
+    let cols = [
+        (1usize, "Name", SortColumn::Name),
+        (2, "Date modified", SortColumn::Modified),
+        (3, "Type", SortColumn::Type),
+        (4, "Size", SortColumn::Size),
+    ];
+    for (id, label, col) in cols {
+        let wide = to_wide(label);
+        let flag = if cur.column == col {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        };
+        // SAFETY: Appends menu item to owned popup menu.
+        let _ = unsafe { AppendMenuW(hmenu, flag, id, PCWSTR(wide.as_ptr())) };
+    }
+    // SAFETY: Appends separator and direction toggle to owned popup menu.
+    unsafe {
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        let asc_w = to_wide("Ascending");
+        let desc_w = to_wide("Descending");
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING
+                | if cur.direction == SortDirection::Ascending {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            10,
+            PCWSTR(asc_w.as_ptr()),
+        );
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING
+                | if cur.direction == SortDirection::Descending {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            11,
+            PCWSTR(desc_w.as_ptr()),
+        );
+    }
+
+    let mut pt = POINT::default();
+    // SAFETY: Queries cursor screen coordinates and shows modal popup menu.
+    let cmd = unsafe {
+        let _ = GetCursorPos(&mut pt);
+        let sel = TrackPopupMenuEx(
+            hmenu,
+            (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+            pt.x,
+            pt.y,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(hmenu);
+        sel.0 as usize
+    };
+
+    let mut next = cur;
+    match cmd {
+        1 => next.column = SortColumn::Name,
+        2 => next.column = SortColumn::Modified,
+        3 => next.column = SortColumn::Type,
+        4 => next.column = SortColumn::Size,
+        10 => next.direction = SortDirection::Ascending,
+        11 => next.direction = SortDirection::Descending,
+        _ => return None,
+    }
+    Some(next)
+}
+
+fn show_view_menu_modal(hwnd: HWND, view_mode: ViewMode, show_hidden: bool) -> Option<usize> {
+    // SAFETY: Creates temporary popup menu destroyed below.
+    let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
+        return None;
+    };
+    let items = [
+        (1usize, "Details", view_mode == ViewMode::Details),
+        (2, "List", view_mode == ViewMode::List),
+        (3, "Small Icons", view_mode == ViewMode::SmallIcons),
+        (4, "Large Icons", view_mode == ViewMode::LargeIcons),
+    ];
+    for (id, label, checked) in items {
+        let wide = to_wide(label);
+        let flag = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+        // SAFETY: Appends menu item to owned popup menu.
+        let _ = unsafe { AppendMenuW(hmenu, flag, id, PCWSTR(wide.as_ptr())) };
+    }
+    // SAFETY: Appends separator and Hidden files toggle.
+    unsafe {
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        let h_w = to_wide("Show hidden files (Ctrl+H)");
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING
+                | if show_hidden {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            10,
+            PCWSTR(h_w.as_ptr()),
+        );
+    }
+
+    let mut pt = POINT::default();
+    // SAFETY: Queries cursor and shows View popup menu.
+    let cmd = unsafe {
+        let _ = GetCursorPos(&mut pt);
+        let sel = TrackPopupMenuEx(
+            hmenu,
+            (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+            pt.x,
+            pt.y,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(hmenu);
+        sel.0 as usize
+    };
+    (cmd != 0).then_some(cmd)
+}
+
 /// Intercepts Explorer window keyboard shortcuts inside the main Win32 message loop.
 ///
 /// Returns `true` if `msg` was consumed and should not be forwarded to `TranslateMessage`.
@@ -2032,22 +2237,23 @@ pub fn handle_explorer_message_shortcut(msg: &MSG) -> bool {
         return false;
     }
     let target = OPEN_EXPLORER_HWNDS.with(|list| {
-        list.borrow()
-            .iter()
-            .copied()
-            .find(|&h| h == msg.hwnd || unsafe { IsChild(h, msg.hwnd) }.as_bool())
+        list.borrow().iter().copied().find(|&h| {
+            // SAFETY: Read-only child hierarchy check for active Explorer windows.
+            h == msg.hwnd || unsafe { IsChild(h, msg.hwnd) }.as_bool()
+        })
     });
     let Some(win_hwnd) = target else {
         return false;
     };
-    // SAFETY: `win_hwnd` is a live `ExplorerWindow` registered in `OPEN_EXPLORER_HWNDS`.
-    let raw = unsafe { GetWindowLongPtrW(win_hwnd, GWLP_USERDATA) };
-    if raw == 0 {
+    let Some(state_rc) = clone_explorer_state(win_hwnd) else {
         return false;
-    }
-    // SAFETY: Non-null `GWLP_USERDATA` points to live `ExplorerWindow` on this STA thread.
-    let win = unsafe { &mut *(raw as *mut ExplorerWindow) };
-    win.handle_key_shortcut(msg.wParam.0 as u16)
+    };
+    let consumed = state_rc
+        .try_borrow_mut()
+        .map(|mut win| win.handle_key_shortcut(msg.wParam.0 as u16))
+        .unwrap_or(false);
+    run_deferred_explorer_action(&state_rc);
+    consumed
 }
 
 unsafe extern "system" fn explorer_wnd_proc(
@@ -2056,94 +2262,136 @@ unsafe extern "system" fn explorer_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: Reads `ExplorerWindow` pointer stored in `GWLP_USERDATA` (0 before initialization).
-    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
-    if raw != 0 {
-        // SAFETY: Valid heap-allocated `ExplorerWindow` owned until `WM_NCDESTROY`.
-        let win = unsafe { &mut *(raw as *mut ExplorerWindow) };
+    if msg == WM_CLOSE {
+        // SAFETY: Triggers normal window destruction with no `RefCell` borrow held.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        return LRESULT(0);
+    }
+    if msg == WM_NCDESTROY {
+        // SAFETY: Reclaims owned `Rc<RefCell<ExplorerWindow>>` from `GWLP_USERDATA` once.
+        let raw = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+        if raw != 0 {
+            // SAFETY: Matches `Rc::into_raw` stored in `ExplorerWindow::create`.
+            unsafe {
+                drop(Rc::from_raw(raw as *const RefCell<ExplorerWindow>));
+            }
+        }
+        return LRESULT(0);
+    }
+
+    if let Some(state_rc) = clone_explorer_state(hwnd) {
+        let mut handled = Some(LRESULT(0));
         match msg {
             WM_SIZE => {
-                win.layout_children();
-                return LRESULT(0);
+                if let Ok(win) = state_rc.try_borrow() {
+                    win.layout_children();
+                }
             }
             WM_ERASEBKGND => {
-                if win.theme.use_custom_chrome() {
-                    let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
-                    let mut rc = RECT::default();
-                    // SAFETY: Paints chrome background with theme color using temporary solid brush.
-                    unsafe {
-                        let _ = GetClientRect(hwnd, &mut rc);
-                        let brush = CreateSolidBrush(COLORREF(win.theme.colors.chrome_bg.0));
-                        let _ = FillRect(hdc, &rc, brush);
-                        let _ = DeleteObject(brush);
+                handled = None;
+                if let Ok(win) = state_rc.try_borrow() {
+                    if win.theme.use_custom_chrome() {
+                        let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+                        let mut rc = RECT::default();
+                        // SAFETY: Paints chrome background with theme color using temporary solid brush.
+                        unsafe {
+                            let _ = GetClientRect(hwnd, &mut rc);
+                            let brush = CreateSolidBrush(COLORREF(win.theme.colors.chrome_bg.0));
+                            let _ = FillRect(hdc, &rc, brush);
+                            let _ = DeleteObject(brush);
+                        }
+                        handled = Some(LRESULT(1));
                     }
-                    return LRESULT(1);
                 }
             }
             WM_COMMAND => {
                 let id = wparam.0 & 0xFFFF;
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u16;
-                win.handle_command(id, code);
-                return LRESULT(0);
+                if let Ok(mut win) = state_rc.try_borrow_mut() {
+                    win.handle_command(id, code);
+                }
             }
             WM_NOTIFY => {
-                return win.handle_notify(lparam);
+                handled = Some(
+                    state_rc
+                        .try_borrow_mut()
+                        .map(|mut win| win.handle_notify(lparam))
+                        .unwrap_or(LRESULT(0)),
+                );
             }
             WM_APP_ENUM_BATCH => {
-                win.drain_enum_events();
-                return LRESULT(0);
+                if let Ok(mut win) = state_rc.try_borrow_mut() {
+                    win.drain_enum_events();
+                }
             }
             WM_APP_SEARCH_BATCH => {
-                win.drain_search_events();
-                return LRESULT(0);
+                if let Ok(mut win) = state_rc.try_borrow_mut() {
+                    win.drain_search_events();
+                }
+            }
+            WM_APP_SORT_DONE => {
+                if let Ok(mut win) = state_rc.try_borrow_mut() {
+                    win.drain_sort_completions();
+                }
             }
             WM_APP_WATCH_EVENT => {
-                win.drain_watch_events();
-                return LRESULT(0);
+                if let Ok(mut win) = state_rc.try_borrow_mut() {
+                    win.drain_watch_events();
+                }
             }
             WM_APP_ICON_READY => {
-                for row in win.icons.poll_ready_updates() {
-                    win.list.redraw_rows(row, row);
+                if let Ok(mut win) = state_rc.try_borrow_mut() {
+                    let updates = win.icons.poll_ready_updates();
+                    for row in updates {
+                        win.list.redraw_rows(row, row);
+                    }
                 }
-                return LRESULT(0);
             }
             WM_APP_OP_DONE => {
-                win.drain_op_completions();
-                return LRESULT(0);
+                if let Ok(mut win) = state_rc.try_borrow_mut() {
+                    win.drain_op_completions();
+                }
             }
             WM_APP_OPEN_TAB => {
-                win.drain_pending_tabs();
-                return LRESULT(0);
+                if let Ok(mut win) = state_rc.try_borrow_mut() {
+                    win.drain_pending_tabs();
+                }
             }
             WM_APP_DROP_FILES => {
-                win.drain_drop_payloads();
-                return LRESULT(0);
+                if let Ok(mut win) = state_rc.try_borrow_mut() {
+                    win.drain_drop_payloads();
+                }
             }
             WM_SETTINGCHANGE => {
-                win.apply_theme_live();
-                return LRESULT(0);
+                if let Ok(mut win) = state_rc.try_borrow_mut() {
+                    win.apply_theme_live();
+                }
             }
             WM_DPICHANGED => {
                 let new_dpi = (wparam.0 & 0xFFFF) as u32;
-                win.apply_dpi(new_dpi);
-                return LRESULT(0);
+                if let Ok(mut win) = state_rc.try_borrow_mut() {
+                    win.apply_dpi(new_dpi);
+                }
             }
             WM_DEVICECHANGE => {
-                win.tree.refresh_drives(&mut win.icons);
-                if win.tabs.active().location == Location::ThisPc {
-                    win.load_active_tab();
+                if let Ok(mut win) = state_rc.try_borrow_mut() {
+                    let ExplorerWindow {
+                        ref mut tree,
+                        ref mut icons,
+                        ..
+                    } = *win;
+                    tree.refresh_drives(icons);
+                    if win.tabs.active().location == Location::ThisPc {
+                        win.load_active_tab();
+                    }
                 }
-                return LRESULT(0);
-            }
-            WM_CLOSE => {
-                // SAFETY: Triggers normal window destruction.
-                let _ = unsafe { DestroyWindow(hwnd) };
-                return LRESULT(0);
             }
             WM_DESTROY => {
-                revoke_drop_target(win.list.hwnd());
-                delete_font(win.font);
-                win.font = HFONT::default();
+                if let Ok(mut win) = state_rc.try_borrow_mut() {
+                    revoke_drop_target(win.list.hwnd());
+                    delete_font(win.font);
+                    win.font = HFONT::default();
+                }
                 OPEN_EXPLORER_HWNDS.with(|list| list.borrow_mut().retain(|&h| h != hwnd));
                 let should_quit = OPEN_EXPLORER_HWNDS.with(|list| list.borrow().is_empty())
                     && QUIT_ON_LAST_CLOSE.with(|q| *q.borrow());
@@ -2151,17 +2399,14 @@ unsafe extern "system" fn explorer_wnd_proc(
                     // SAFETY: Ends message loop when last standalone Explorer window closes.
                     unsafe { PostQuitMessage(0) };
                 }
-                return LRESULT(0);
             }
-            WM_NCDESTROY => {
-                // SAFETY: Reclaims owned `ExplorerWindow` allocation exactly once on final teardown.
-                unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    drop(Box::from_raw(raw as *mut ExplorerWindow));
-                }
-                return LRESULT(0);
+            _ => {
+                handled = None;
             }
-            _ => {}
+        }
+        run_deferred_explorer_action(&state_rc);
+        if let Some(res) = handled {
+            return res;
         }
     }
     // SAFETY: Standard Win32 default window procedure.

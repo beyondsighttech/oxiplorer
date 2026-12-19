@@ -152,7 +152,7 @@ Test Desktop, Taskbar, System Tray, Win 11 / Classic Win 7 Start Menu, Unclutter
 .\target\release\rexplorer.exe --unset-default-explorer
 ```
 
-Before writing `HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell`, `--shell-install` automatically generates two standalone recovery files in `%APPDATA%\rexplorer\`:
+Before writing `HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell`, `--shell-install` automatically generates two standalone recovery files in `%LOCALAPPDATA%\rust-explorer\`:
 - `restore-windows-explorer.bat` — double-click or run from `Ctrl+Shift+Esc` -> Task Manager -> Run new task to restore stock `explorer.exe` even if `rexplorer.exe` is moved or deleted.
 - `restore-windows-explorer.reg` — standard Registry Editor rollback file.
 

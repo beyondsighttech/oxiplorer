@@ -242,8 +242,8 @@ impl WindowsShellOpBackend {
     fn create_file_op(
         &self,
         flags: windows::Win32::UI::Shell::FILEOPERATION_FLAGS,
-    ) -> FileOpOutcome<(IFileOperation, Arc<Mutex<SinkRecords>>, u32)> {
-        let _com = ComStaGuard::init().map_err(win_to_op)?;
+    ) -> FileOpOutcome<(ComStaGuard, IFileOperation, Arc<Mutex<SinkRecords>>, u32)> {
+        let com = ComStaGuard::init().map_err(win_to_op)?;
         // SAFETY: Instantiates standard Windows in-proc `CLSID_FileOperation`.
         let op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }
             .map_err(|e| FileOpError::Io(std::io::Error::other(e.to_string())))?;
@@ -262,7 +262,7 @@ impl WindowsShellOpBackend {
             let cookie = op
                 .Advise(&sink)
                 .map_err(|e| FileOpError::Io(std::io::Error::other(e.to_string())))?;
-            Ok((op, records, cookie))
+            Ok((com, op, records, cookie))
         }
     }
 }
@@ -280,7 +280,8 @@ fn create_shell_item(path: &Path) -> FileOpOutcome<IShellItem> {
 
 impl FileOpBackend for WindowsShellOpBackend {
     fn copy(&self, sources: &[PathBuf], dest_dir: &Path) -> FileOpOutcome<UndoRecord> {
-        let (op, records, cookie) = self.create_file_op(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR)?;
+        let (_com, op, records, cookie) =
+            self.create_file_op(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR)?;
         let dest_item = create_shell_item(dest_dir)?;
         for src in sources {
             let item = create_shell_item(src)?;
@@ -291,13 +292,16 @@ impl FileOpBackend for WindowsShellOpBackend {
         // SAFETY: Executes queued operations and unregisters progress sink.
         let perf = unsafe { op.PerformOperations() };
         let _ = unsafe { op.Unadvise(cookie) };
+        drop(dest_item);
+        drop(op);
         perf.map_err(|e| FileOpError::Io(std::io::Error::other(e.to_string())))?;
         let created = records.lock().map(|r| r.copied.clone()).unwrap_or_default();
         Ok(UndoRecord::CopyCreated(created))
     }
 
     fn move_items(&self, sources: &[PathBuf], dest_dir: &Path) -> FileOpOutcome<UndoRecord> {
-        let (op, records, cookie) = self.create_file_op(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR)?;
+        let (_com, op, records, cookie) =
+            self.create_file_op(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR)?;
         let dest_item = create_shell_item(dest_dir)?;
         for src in sources {
             let item = create_shell_item(src)?;
@@ -308,6 +312,8 @@ impl FileOpBackend for WindowsShellOpBackend {
         // SAFETY: Executes queued operations and unregisters progress sink.
         let perf = unsafe { op.PerformOperations() };
         let _ = unsafe { op.Unadvise(cookie) };
+        drop(dest_item);
+        drop(op);
         perf.map_err(|e| FileOpError::Io(std::io::Error::other(e.to_string())))?;
         let items = records.lock().map(|r| r.moved.clone()).unwrap_or_default();
         Ok(UndoRecord::Move { items })
@@ -319,7 +325,7 @@ impl FileOpBackend for WindowsShellOpBackend {
                 "invalid filename for rename".to_string(),
             ));
         }
-        let (op, records, cookie) = self.create_file_op(FOF_ALLOWUNDO)?;
+        let (_com, op, records, cookie) = self.create_file_op(FOF_ALLOWUNDO)?;
         let item = create_shell_item(source)?;
         let wide_name = to_wide(new_name);
         // SAFETY: Queues rename operation with NUL-terminated UTF-16 new name.
@@ -328,6 +334,8 @@ impl FileOpBackend for WindowsShellOpBackend {
         // SAFETY: Performs rename and unadvises progress sink.
         let perf = unsafe { op.PerformOperations() };
         let _ = unsafe { op.Unadvise(cookie) };
+        drop(item);
+        drop(op);
         perf.map_err(|e| FileOpError::Io(std::io::Error::other(e.to_string())))?;
         let pair = records.lock().ok().and_then(|r| r.renamed.clone());
         let (from, to) = pair.unwrap_or_else(|| {
@@ -340,7 +348,8 @@ impl FileOpBackend for WindowsShellOpBackend {
     }
 
     fn delete_to_recycle(&self, sources: &[PathBuf]) -> FileOpOutcome<Vec<UndoRecord>> {
-        let (op, records, cookie) = self.create_file_op(FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE)?;
+        let (_com, op, records, cookie) =
+            self.create_file_op(FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE)?;
         for src in sources {
             let item = create_shell_item(src)?;
             // SAFETY: Queues recycle deletion item on `IFileOperation`.
@@ -350,6 +359,7 @@ impl FileOpBackend for WindowsShellOpBackend {
         // SAFETY: Performs deletion and unadvises progress sink.
         let perf = unsafe { op.PerformOperations() };
         let _ = unsafe { op.Unadvise(cookie) };
+        drop(op);
         perf.map_err(|e| FileOpError::Io(std::io::Error::other(e.to_string())))?;
         let recycled = records
             .lock()
@@ -359,7 +369,7 @@ impl FileOpBackend for WindowsShellOpBackend {
     }
 
     fn delete_permanent(&self, sources: &[PathBuf]) -> FileOpOutcome<()> {
-        let (op, _records, cookie) =
+        let (_com, op, _records, cookie) =
             self.create_file_op(windows::Win32::UI::Shell::FILEOPERATION_FLAGS(0))?;
         for src in sources {
             let item = create_shell_item(src)?;
@@ -370,6 +380,7 @@ impl FileOpBackend for WindowsShellOpBackend {
         // SAFETY: Performs permanent deletion and unadvises progress sink.
         let perf = unsafe { op.PerformOperations() };
         let _ = unsafe { op.Unadvise(cookie) };
+        drop(op);
         perf.map_err(|e| FileOpError::Io(std::io::Error::other(e.to_string())))
     }
 
@@ -393,7 +404,7 @@ impl FileOpBackend for WindowsShellOpBackend {
         let new_name = original
             .file_name()
             .ok_or_else(|| FileOpError::InvalidInput("original path has no name".to_string()))?;
-        let (op, _records, cookie) = self.create_file_op(FOF_NOCONFIRMMKDIR)?;
+        let (_com, op, _records, cookie) = self.create_file_op(FOF_NOCONFIRMMKDIR)?;
         let src_item = create_shell_item(recycle_path)?;
         let dst_item = create_shell_item(dest_dir)?;
         let wide_name = os_to_wide(new_name);
@@ -402,6 +413,9 @@ impl FileOpBackend for WindowsShellOpBackend {
             .map_err(|e| FileOpError::Io(std::io::Error::other(e.to_string())))?;
         let perf = unsafe { op.PerformOperations() };
         let _ = unsafe { op.Unadvise(cookie) };
+        drop(dst_item);
+        drop(src_item);
+        drop(op);
         perf.map_err(|e| FileOpError::Io(std::io::Error::other(e.to_string())))
     }
 }

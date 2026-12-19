@@ -11,7 +11,6 @@ use explorer_core::{
     AppConfig, DirectoryView, DirectoryWatcher, EntryStore, ViewMode, WatchEvent,
     FILE_ATTRIBUTE_DIRECTORY,
 };
-use explorer_win32::context_menu::{show_classic_context_menu, ContextMenuResult};
 use explorer_win32::icons::IconCache;
 use explorer_win32::listview::VirtualListView;
 use explorer_win32::shell_hooks::{
@@ -26,7 +25,7 @@ use explorer_win32::window::{
 };
 use explorer_win32::Win32Result;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, EndPaint, InvalidateRect, PAINTSTRUCT,
 };
@@ -138,7 +137,7 @@ impl DesktopWindow {
         let (watch_tx, watch_rx) = unbounded();
         let watchers = start_desktop_watchers(hwnd, watch_tx);
 
-        let mut state = Box::new(Self {
+        let state = Rc::new(RefCell::new(Self {
             hwnd,
             virtual_origin: (vx, vy),
             wallpaper: WallpaperRenderer::load_current(),
@@ -148,13 +147,16 @@ impl DesktopWindow {
             entry_dirs: Vec::new(),
             _watchers: watchers,
             watch_rx,
-        });
+        }));
 
-        state.layout_primary_list();
-        state.reload_desktop_items();
+        {
+            let mut s = state.borrow_mut();
+            s.layout_primary_list();
+            s.reload_desktop_items();
+        }
 
-        let ptr = Box::into_raw(state);
-        // SAFETY: Stores owned `DesktopWindow` in `GWLP_USERDATA`; reclaimed in `WM_NCDESTROY`.
+        let ptr = Rc::into_raw(state);
+        // SAFETY: Stores owned `Rc<RefCell<DesktopWindow>>` in `GWLP_USERDATA`; reclaimed in `WM_NCDESTROY`.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
             let _ = SetWindowPos(
@@ -179,7 +181,10 @@ impl DesktopWindow {
             let live_saved: Vec<HWND> = saved
                 .iter()
                 .copied()
-                .filter(|&h| unsafe { IsWindow(h).as_bool() && IsIconic(h).as_bool() })
+                .filter(|&h| {
+                    // SAFETY: Read-only window validity and minimized-state query.
+                    unsafe { IsWindow(h).as_bool() && IsIconic(h).as_bool() }
+                })
                 .collect();
             if !live_saved.is_empty() {
                 for h in live_saved {
@@ -260,23 +265,6 @@ impl DesktopWindow {
             let _ = shell_execute(self.hwnd, &full, None, None);
         }
     }
-
-    fn show_menu_at(&mut self, pt: POINT) {
-        let user_desktop = desktop_directories().into_iter().next().unwrap_or_default();
-        let names: Vec<String> = self
-            .list
-            .selected_rows()
-            .into_iter()
-            .filter_map(|r| self.view.visible_entry(r).map(|e| e.name.to_string()))
-            .collect();
-        if let Ok(ContextMenuResult::InterceptedVerb(v)) =
-            show_classic_context_menu(self.hwnd, &user_desktop, &names, pt, &[])
-        {
-            if v == "open" {
-                self.activate_focused();
-            }
-        }
-    }
 }
 
 fn desktop_directories() -> Vec<PathBuf> {
@@ -315,32 +303,58 @@ fn start_desktop_watchers(hwnd: HWND, tx: Sender<WatchEvent>) -> Vec<DirectoryWa
         .collect()
 }
 
+fn clone_desktop_state(hwnd: HWND) -> Option<Rc<RefCell<DesktopWindow>>> {
+    // SAFETY: Reads `Rc<RefCell<DesktopWindow>>` raw pointer from `GWLP_USERDATA`.
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if raw == 0 {
+        return None;
+    }
+    let ptr = raw as *const RefCell<DesktopWindow>;
+    // SAFETY: Increments strong count so `WM_NCDESTROY` cannot free state while this frame runs.
+    unsafe {
+        Rc::increment_strong_count(ptr);
+        Some(Rc::from_raw(ptr))
+    }
+}
+
 unsafe extern "system" fn desktop_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: Retrieves owned `DesktopWindow` pointer stored in `GWLP_USERDATA`.
-    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
-    if raw != 0 {
-        // SAFETY: Pointer remains live until `WM_NCDESTROY`.
-        let desk = unsafe { &mut *(raw as *mut DesktopWindow) };
+    if msg == WM_NCDESTROY {
+        // SAFETY: Reclaims owned `Rc<RefCell<DesktopWindow>>` from `GWLP_USERDATA` exactly once.
+        let raw = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+        if raw != 0 {
+            // SAFETY: Matches `Rc::into_raw` stored in `DesktopWindow::create`.
+            unsafe {
+                drop(Rc::from_raw(raw as *const RefCell<DesktopWindow>));
+            }
+        }
+        return LRESULT(0);
+    }
+
+    if let Some(state_rc) = clone_desktop_state(hwnd) {
         match msg {
             WM_ERASEBKGND => return LRESULT(1),
             WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                // SAFETY: Standard Win32 `BeginPaint`/`EndPaint` pair.
-                unsafe {
-                    let hdc = BeginPaint(hwnd, &mut ps);
-                    desk.wallpaper.paint(hdc, desk.virtual_origin);
-                    let _ = EndPaint(hwnd, &ps);
+                if let Ok(desk) = state_rc.try_borrow() {
+                    let mut ps = PAINTSTRUCT::default();
+                    // SAFETY: Standard Win32 `BeginPaint`/`EndPaint` pair.
+                    unsafe {
+                        let hdc = BeginPaint(hwnd, &mut ps);
+                        desk.wallpaper.paint(hdc, desk.virtual_origin);
+                        let _ = EndPaint(hwnd, &ps);
+                    }
+                    return LRESULT(0);
                 }
-                return LRESULT(0);
             }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
-                desk.wallpaper = WallpaperRenderer::load_current();
-                desk.layout_primary_list();
+                if let Ok(mut desk) = state_rc.try_borrow_mut() {
+                    desk.wallpaper = WallpaperRenderer::load_current();
+                    desk.layout_primary_list();
+                }
                 // SAFETY: Repaints desktop wallpaper after display or theme change.
                 unsafe {
                     let _ = InvalidateRect(hwnd, None, false);
@@ -348,23 +362,27 @@ unsafe extern "system" fn desktop_wnd_proc(
                 return LRESULT(0);
             }
             WM_APP_DESKTOP_WATCH => {
-                while desk.watch_rx.try_recv().is_ok() {}
-                desk.reload_desktop_items();
-                return LRESULT(0);
-            }
-            WM_APP_DESKTOP_ICON => {
-                for row in desk.icons.poll_ready_updates() {
-                    desk.list.redraw_rows(row, row);
+                if let Ok(mut desk) = state_rc.try_borrow_mut() {
+                    while desk.watch_rx.try_recv().is_ok() {}
+                    desk.reload_desktop_items();
                 }
                 return LRESULT(0);
             }
-            WM_NOTIFY => {
-                if lparam.0 != 0 {
-                    // SAFETY: `lparam` points to `NMHDR` during `WM_NOTIFY`.
-                    let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
-                    if hdr.idFrom == ID_DESKTOP_LIST {
-                        match hdr.code {
-                            LVN_GETDISPINFOW => {
+            WM_APP_DESKTOP_ICON => {
+                if let Ok(mut desk) = state_rc.try_borrow_mut() {
+                    for row in desk.icons.poll_ready_updates() {
+                        desk.list.redraw_rows(row, row);
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_NOTIFY if lparam.0 != 0 => {
+                // SAFETY: `lparam` points to `NMHDR` during `WM_NOTIFY`.
+                let hdr = unsafe { &*(lparam.0 as *const NMHDR) };
+                if hdr.idFrom == ID_DESKTOP_LIST {
+                    match hdr.code {
+                        LVN_GETDISPINFOW => {
+                            if let Ok(mut desk) = state_rc.try_borrow_mut() {
                                 // SAFETY: `LVN_GETDISPINFOW` payload is `NMLVDISPINFOW`.
                                 let lvdi = unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) };
                                 let dir = usize::try_from(lvdi.item.iItem)
@@ -373,46 +391,59 @@ unsafe extern "system" fn desktop_wnd_proc(
                                     .and_then(|i| desk.entry_dirs.get(i as usize))
                                     .cloned()
                                     .unwrap_or_default();
-                                VirtualListView::handle_get_disp_info(
-                                    lvdi,
-                                    &desk.view,
-                                    &mut desk.icons,
-                                    &dir,
-                                );
-                                return LRESULT(0);
+                                let DesktopWindow {
+                                    ref view,
+                                    ref mut icons,
+                                    ..
+                                } = *desk;
+                                VirtualListView::handle_get_disp_info(lvdi, view, icons, &dir);
                             }
-                            LVN_ODFINDITEMW => {
+                            return LRESULT(0);
+                        }
+                        LVN_ODFINDITEMW => {
+                            if let Ok(desk) = state_rc.try_borrow() {
                                 // SAFETY: `LVN_ODFINDITEMW` payload is `NMLVFINDITEMW`.
                                 let find = unsafe { &*(lparam.0 as *const NMLVFINDITEMW) };
                                 return LRESULT(VirtualListView::handle_od_find_item(
                                     find, &desk.view,
                                 ));
                             }
-                            NM_DBLCLK => {
-                                desk.activate_focused();
-                                return LRESULT(0);
-                            }
-                            NM_RCLICK => {
-                                // SAFETY: `NM_RCLICK` payload is `NMITEMACTIVATE`.
-                                let act = unsafe { &*(lparam.0 as *const NMITEMACTIVATE) };
-                                let mut pt = act.ptAction;
-                                // SAFETY: Converts client point to screen coordinates.
-                                let _ = unsafe { ClientToScreen(desk.list.hwnd(), &mut pt) };
-                                desk.show_menu_at(pt);
-                                return LRESULT(0);
-                            }
-                            _ => {}
                         }
+                        NM_DBLCLK => {
+                            if let Ok(desk) = state_rc.try_borrow() {
+                                desk.activate_focused();
+                            }
+                            return LRESULT(0);
+                        }
+                        NM_RCLICK => {
+                            // SAFETY: `NM_RCLICK` payload is `NMITEMACTIVATE`.
+                            let act = unsafe { &*(lparam.0 as *const NMITEMACTIVATE) };
+                            let mut pt = act.ptAction;
+                            let list_hwnd = state_rc.borrow().list.hwnd();
+                            // SAFETY: Converts client point to screen coordinates.
+                            let _ = unsafe { ClientToScreen(list_hwnd, &mut pt) };
+                            // Borrow released before `TrackPopupMenuEx` inside `show_menu_at`.
+                            let target = state_rc.try_borrow().ok().and_then(|desk| {
+                                let row = desk.list.focused_row()?;
+                                let entry = desk.view.visible_entry(row)?;
+                                let idx = desk.view.entry_index_at_row(row)? as usize;
+                                let dir = desk.entry_dirs.get(idx)?.clone();
+                                Some((desk.hwnd, dir, entry.name.to_string()))
+                            });
+                            if let Some((owner, dir, name)) = target {
+                                let _ = explorer_win32::context_menu::show_classic_context_menu(
+                                    owner,
+                                    &dir,
+                                    &[name],
+                                    pt,
+                                    &[],
+                                );
+                            }
+                            return LRESULT(0);
+                        }
+                        _ => {}
                     }
                 }
-            }
-            WM_NCDESTROY => {
-                // SAFETY: Reclaims owned `DesktopWindow` allocation exactly once.
-                unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    drop(Box::from_raw(raw as *mut DesktopWindow));
-                }
-                return LRESULT(0);
             }
             _ => {}
         }

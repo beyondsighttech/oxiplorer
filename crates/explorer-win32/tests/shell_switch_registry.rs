@@ -31,6 +31,7 @@ fn write_sz(subkey: &str, name: &str, value: &str) {
     let sk = to_wide(subkey);
     let nm = to_wide(name);
     let val = to_wide(value);
+    // SAFETY: `val` is a valid UTF-16 slice; viewing its byte representation is sound.
     let bytes: &[u8] =
         unsafe { std::slice::from_raw_parts(val.as_ptr().cast::<u8>(), val.len() * 2) };
     let mut hkey = HKEY::default();

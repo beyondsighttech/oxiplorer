@@ -208,7 +208,7 @@ impl TaskbarWindow {
         }
         let shell_hook_msg = register_shell_hook(hwnd);
 
-        let mut state = Box::new(Self {
+        let state = Rc::new(RefCell::new(Self {
             hwnd,
             preview,
             dpi,
@@ -233,15 +233,18 @@ impl TaskbarWindow {
             pin_buttons: Vec::new(),
             window_buttons: Vec::new(),
             tray_buttons: Vec::new(),
-        });
+        }));
 
-        state.rebuild_pinned_buttons();
-        state.refresh_windows();
-        state.refresh_sensors();
-        state.layout();
+        {
+            let mut s = state.borrow_mut();
+            s.rebuild_pinned_buttons();
+            s.refresh_windows();
+            s.refresh_sensors();
+            s.layout();
+        }
 
-        let ptr = Box::into_raw(state);
-        // SAFETY: Stores owned `TaskbarWindow` in `GWLP_USERDATA`; reclaimed in `WM_NCDESTROY`.
+        let ptr = Rc::into_raw(state);
+        // SAFETY: Stores owned `Rc<RefCell<TaskbarWindow>>` in `GWLP_USERDATA`; reclaimed in `WM_NCDESTROY`.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
             let _ = SetTimer(hwnd, TIMER_CLOCK_AND_SENSORS, 1_000, None);
@@ -254,33 +257,31 @@ impl TaskbarWindow {
 
     /// Moves keyboard focus to the Start/Taskbar strip (`Win+T`).
     pub fn focus_taskbar_strip(taskbar_hwnd: HWND) {
-        // SAFETY: Reads `TaskbarWindow` stored on `taskbar_hwnd`.
-        let raw = unsafe { GetWindowLongPtrW(taskbar_hwnd, GWLP_USERDATA) };
-        if raw != 0 {
-            let tb = unsafe { &*(raw as *const TaskbarWindow) };
-            let target = tb
-                .window_buttons
-                .first()
-                .map(|(b, _)| *b)
-                .unwrap_or(tb.start_btn);
-            // SAFETY: Moves keyboard focus to first taskbar button.
-            let _ = unsafe { SetFocus(target) };
+        if let Some(state_rc) = clone_taskbar_state(taskbar_hwnd) {
+            if let Ok(tb) = state_rc.try_borrow() {
+                let target = tb
+                    .window_buttons
+                    .first()
+                    .map(|(b, _)| *b)
+                    .unwrap_or(tb.start_btn);
+                // SAFETY: Moves keyboard focus to first taskbar button.
+                let _ = unsafe { SetFocus(target) };
+            }
         }
     }
 
     /// Moves keyboard focus to the System Tray / OS indicators (`Win+B`).
     pub fn focus_system_tray(taskbar_hwnd: HWND) {
-        // SAFETY: Reads `TaskbarWindow` stored on `taskbar_hwnd`.
-        let raw = unsafe { GetWindowLongPtrW(taskbar_hwnd, GWLP_USERDATA) };
-        if raw != 0 {
-            let tb = unsafe { &*(raw as *const TaskbarWindow) };
-            let target = tb
-                .tray_buttons
-                .first()
-                .map(|(b, _)| *b)
-                .unwrap_or(tb.vol_btn);
-            // SAFETY: Moves keyboard focus to first tray indicator button.
-            let _ = unsafe { SetFocus(target) };
+        if let Some(state_rc) = clone_taskbar_state(taskbar_hwnd) {
+            if let Ok(tb) = state_rc.try_borrow() {
+                let target = tb
+                    .tray_buttons
+                    .first()
+                    .map(|(b, _)| *b)
+                    .unwrap_or(tb.vol_btn);
+                // SAFETY: Moves keyboard focus to first tray indicator button.
+                let _ = unsafe { SetFocus(target) };
+            }
         }
     }
 
@@ -337,12 +338,61 @@ impl TaskbarWindow {
     }
 
     fn refresh_windows(&mut self) {
-        let live = enumerate_taskbar_windows();
+        let live: Vec<TaskbarWindowInfo> =
+            enumerate_taskbar_windows().into_iter().take(24).collect();
+        // Skip rebuilding if the set and order of windows + titles + minimized flags are unchanged,
+        // preserving keyboard and screen-reader focus across periodic timer ticks.
+        if self.window_buttons.len() == live.len()
+            && self
+                .window_buttons
+                .iter()
+                .zip(live.iter())
+                .all(|((_, old), new)| {
+                    old.hwnd == new.hwnd
+                        && old.title == new.title
+                        && old.is_minimized == new.is_minimized
+                })
+        {
+            return;
+        }
+        // If only titles or minimized states changed for the same HWND sequence, update in place.
+        if self.window_buttons.len() == live.len()
+            && self
+                .window_buttons
+                .iter()
+                .zip(live.iter())
+                .all(|((_, old), new)| old.hwnd == new.hwnd)
+        {
+            for ((btn, old), new) in self.window_buttons.iter_mut().zip(live) {
+                if old.title != new.title || old.is_minimized != new.is_minimized {
+                    let label = truncate_label(&new.title, 20);
+                    let acc = if new.is_minimized {
+                        format!("{} (minimized)", new.title)
+                    } else {
+                        new.title.clone()
+                    };
+                    set_btn_text_and_acc(*btn, &label, &acc);
+                    *old = new;
+                }
+            }
+            return;
+        }
+
+        // Preserve keyboard focus on the matching target window if one of our buttons was focused.
+        // SAFETY: Read-only query for currently focused control.
+        let focused_btn = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
+        let focused_target = self
+            .window_buttons
+            .iter()
+            .find(|(b, _)| *b == focused_btn)
+            .map(|(_, info)| info.hwnd);
+
         for (h, _) in self.window_buttons.drain(..) {
             // SAFETY: Destroys previous dynamic window button.
             let _ = unsafe { DestroyWindow(h) };
         }
-        for (i, info) in live.into_iter().take(24).enumerate() {
+        let mut restore_focus_btn = None;
+        for (i, info) in live.into_iter().enumerate() {
             let label = truncate_label(&info.title, 20);
             let acc = if info.is_minimized {
                 format!("{} (minimized)", info.title)
@@ -357,10 +407,17 @@ impl TaskbarWindow {
                 &self.theme,
                 self.font,
             ) {
+                if focused_target == Some(info.hwnd) {
+                    restore_focus_btn = Some(btn);
+                }
                 self.window_buttons.push((btn, info));
             }
         }
         self.layout();
+        if let Some(btn) = restore_focus_btn {
+            // SAFETY: Restores keyboard focus onto the replacement button for the same window.
+            let _ = unsafe { SetFocus(btn) };
+        }
     }
 
     fn rebuild_tray_buttons(&mut self) {
@@ -706,139 +763,16 @@ impl TaskbarWindow {
         }
     }
 
-    fn handle_context_menu(&mut self, source_hwnd: HWND) {
-        if source_hwnd == self.start_btn {
-            (self.callbacks.on_quick_link)(self.hwnd);
-            return;
-        }
-        if let Some((_, info)) = self.window_buttons.iter().find(|(b, _)| *b == source_hwnd) {
-            let target = info.hwnd;
-            show_window_button_menu(self.hwnd, target);
-            return;
-        }
-        if let Some((_, icon)) = self.tray_buttons.iter().find(|(b, _)| *b == source_hwnd) {
-            forward_tray_callback(icon, true);
-            return;
-        }
-        // Right-clicking taskbar background shows Start Menu style & Uncluttered Taskbar toggles.
-        self.show_taskbar_settings_menu();
-    }
-
-    fn show_taskbar_settings_menu(&mut self) {
-        // SAFETY: Creates temporary accessible popup menu destroyed below.
-        let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
-            return;
-        };
-        let (start_style, tb_style) = {
-            let cfg = self.config.borrow();
-            (cfg.start_menu_style, cfg.taskbar_style)
-        };
-        let entries = [
-            (
-                1usize,
-                "Start menu: Windows &11",
-                start_style == StartMenuStyle::Win11,
-            ),
-            (
-                2,
-                "Start menu: Classic Windows &7",
-                start_style == StartMenuStyle::ClassicWin7,
-            ),
-            (
-                3,
-                "&Uncluttered taskbar",
-                tb_style == TaskbarStyle::Uncluttered,
-            ),
-        ];
-        for (id, label, checked) in entries {
-            let w = to_wide(label);
-            let flag = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
-            // SAFETY: Appends menu item to owned popup menu.
-            let _ = unsafe { AppendMenuW(menu, flag, id, PCWSTR(w.as_ptr())) };
-        }
-        // SAFETY: Appends separator and quick utilities.
-        unsafe {
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            for (id, label) in [
-                (10usize, "Task &Manager"),
-                (11, "File &Explorer"),
-                (12, "&Run..."),
-            ] {
-                let w = to_wide(label);
-                let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(w.as_ptr()));
-            }
-        }
-
-        let mut pt = POINT::default();
-        // SAFETY: Shows modal popup menu and frees handle.
-        let cmd = unsafe {
-            let _ = GetCursorPos(&mut pt);
-            let sel = TrackPopupMenuEx(
-                menu,
-                (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
-                pt.x,
-                pt.y,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-            sel.0 as usize
-        };
-
-        match cmd {
-            1 => {
-                {
-                    let mut cfg = self.config.borrow_mut();
-                    cfg.start_menu_style = StartMenuStyle::Win11;
-                    let _ = cfg.save(&AppConfig::default_config_path());
-                }
-                UiaAnnouncer::announce(self.hwnd, "Start menu set to Windows 11 style");
-            }
-            2 => {
-                {
-                    let mut cfg = self.config.borrow_mut();
-                    cfg.start_menu_style = StartMenuStyle::ClassicWin7;
-                    let _ = cfg.save(&AppConfig::default_config_path());
-                }
-                UiaAnnouncer::announce(self.hwnd, "Start menu set to Classic Windows 7 style");
-            }
-            3 => {
-                let next = if tb_style == TaskbarStyle::Uncluttered {
-                    TaskbarStyle::Standard
-                } else {
-                    TaskbarStyle::Uncluttered
-                };
-                {
-                    let mut cfg = self.config.borrow_mut();
-                    cfg.taskbar_style = next;
-                    let _ = cfg.save(&AppConfig::default_config_path());
-                }
-                self.apply_taskbar_style_live();
-                UiaAnnouncer::announce(
-                    self.hwnd,
-                    if next == TaskbarStyle::Uncluttered {
-                        "Uncluttered taskbar enabled"
-                    } else {
-                        "Standard taskbar enabled"
-                    },
-                );
-            }
-            10 => {
-                let _ = shell_execute(self.hwnd, Path::new("taskmgr.exe"), None, None);
-            }
-            11 => (self.callbacks.on_open_explorer)(Location::ThisPc),
-            12 => (self.callbacks.on_open_run)(self.hwnd),
-            _ => {}
-        }
-    }
-
     fn prune_dead_tray_icons(&mut self) {
         let dead: Vec<u32> = self
             .tray_registry
             .items()
             .iter()
             .map(|i| i.key.hwnd)
-            .filter(|&h| !unsafe { IsWindow(HWND(h as usize as *mut _)) }.as_bool())
+            .filter(|&h| {
+                // SAFETY: Read-only window validity check for pruning dead tray icons.
+                !unsafe { IsWindow(HWND(h as usize as *mut _)) }.as_bool()
+            })
             .collect();
         if !dead.is_empty() {
             for h in dead {
@@ -994,84 +928,302 @@ unsafe extern "system" fn tray_notify_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+fn clone_taskbar_state(hwnd: HWND) -> Option<Rc<RefCell<TaskbarWindow>>> {
+    // SAFETY: Reads `Rc<RefCell<TaskbarWindow>>` raw pointer from `GWLP_USERDATA`.
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if raw == 0 {
+        return None;
+    }
+    let ptr = raw as *const RefCell<TaskbarWindow>;
+    // SAFETY: Increments strong count so `WM_NCDESTROY` cannot free state while this frame runs.
+    unsafe {
+        Rc::increment_strong_count(ptr);
+        Some(Rc::from_raw(ptr))
+    }
+}
+
+fn show_taskbar_settings_menu_modal(state_rc: &Rc<RefCell<TaskbarWindow>>) {
+    let snapshot = state_rc.try_borrow().ok().map(|tb| {
+        let cfg = tb.config.borrow();
+        (
+            tb.hwnd,
+            cfg.start_menu_style,
+            cfg.taskbar_style,
+            Rc::clone(&tb.config),
+            Rc::clone(&tb.callbacks.on_open_explorer),
+            Rc::clone(&tb.callbacks.on_open_run),
+        )
+    });
+    let Some((hwnd, start_style, tb_style, config, on_open_explorer, on_open_run)) = snapshot
+    else {
+        return;
+    };
+    // SAFETY: Creates temporary accessible popup menu destroyed below.
+    let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+        return;
+    };
+    let entries = [
+        (
+            1usize,
+            "Start menu: Windows &11",
+            start_style == StartMenuStyle::Win11,
+        ),
+        (
+            2,
+            "Start menu: Classic Windows &7",
+            start_style == StartMenuStyle::ClassicWin7,
+        ),
+        (
+            3,
+            "&Uncluttered taskbar",
+            tb_style == TaskbarStyle::Uncluttered,
+        ),
+    ];
+    for (id, label, checked) in entries {
+        let w = to_wide(label);
+        let flag = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+        // SAFETY: Appends menu item to owned popup menu.
+        let _ = unsafe { AppendMenuW(menu, flag, id, PCWSTR(w.as_ptr())) };
+    }
+    // SAFETY: Appends separator and quick utilities.
+    unsafe {
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        for (id, label) in [
+            (10usize, "Task &Manager"),
+            (11, "File &Explorer"),
+            (12, "&Run..."),
+        ] {
+            let w = to_wide(label);
+            let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(w.as_ptr()));
+        }
+    }
+
+    let mut pt = POINT::default();
+    // SAFETY: Shows modal popup menu and frees handle; no `RefCell` borrow held.
+    let cmd = unsafe {
+        let _ = GetCursorPos(&mut pt);
+        let sel = TrackPopupMenuEx(
+            menu,
+            (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+            pt.x,
+            pt.y,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        sel.0 as usize
+    };
+
+    match cmd {
+        1 => {
+            {
+                let mut cfg = config.borrow_mut();
+                cfg.start_menu_style = StartMenuStyle::Win11;
+                let _ = cfg.save(&AppConfig::default_config_path());
+            }
+            UiaAnnouncer::announce(hwnd, "Start menu set to Windows 11 style");
+        }
+        2 => {
+            {
+                let mut cfg = config.borrow_mut();
+                cfg.start_menu_style = StartMenuStyle::ClassicWin7;
+                let _ = cfg.save(&AppConfig::default_config_path());
+            }
+            UiaAnnouncer::announce(hwnd, "Start menu set to Classic Windows 7 style");
+        }
+        3 => {
+            let next = if tb_style == TaskbarStyle::Uncluttered {
+                TaskbarStyle::Standard
+            } else {
+                TaskbarStyle::Uncluttered
+            };
+            {
+                let mut cfg = config.borrow_mut();
+                cfg.taskbar_style = next;
+                let _ = cfg.save(&AppConfig::default_config_path());
+            }
+            if let Ok(mut tb) = state_rc.try_borrow_mut() {
+                tb.apply_taskbar_style_live();
+            }
+            UiaAnnouncer::announce(
+                hwnd,
+                if next == TaskbarStyle::Uncluttered {
+                    "Uncluttered taskbar enabled"
+                } else {
+                    "Standard taskbar enabled"
+                },
+            );
+        }
+        10 => {
+            let _ = shell_execute(hwnd, Path::new("taskmgr.exe"), None, None);
+        }
+        11 => on_open_explorer(Location::ThisPc),
+        12 => on_open_run(hwnd),
+        _ => {}
+    }
+}
+
 unsafe extern "system" fn taskbar_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: Retrieves owned `TaskbarWindow` pointer from `GWLP_USERDATA`.
-    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
-    if raw != 0 {
-        // SAFETY: Pointer stays valid until `WM_NCDESTROY`.
-        let tb = unsafe { &mut *(raw as *mut TaskbarWindow) };
-        if tb.shell_hook_msg != 0 && msg == tb.shell_hook_msg {
+    if msg == WM_NCDESTROY {
+        // SAFETY: Cleans up timers, GDI font, owned `Rc<RefCell<TaskbarWindow>>`, and exits shell message loop.
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_CLOCK_AND_SENSORS);
+            let _ = KillTimer(hwnd, TIMER_WINDOW_SYNC);
+        }
+        let raw = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+        if raw != 0 {
+            // SAFETY: Matches `Rc::into_raw` stored in `TaskbarWindow::create`.
+            let rc = unsafe { Rc::from_raw(raw as *const RefCell<TaskbarWindow>) };
+            if let Ok(tb) = rc.try_borrow() {
+                delete_font(tb.font);
+            }
+            drop(rc);
+        }
+        // SAFETY: Signals shell message loop to exit cleanly.
+        unsafe { PostQuitMessage(0) };
+        return LRESULT(0);
+    }
+
+    if let Some(state_rc) = clone_taskbar_state(hwnd) {
+        let shell_hook_msg = state_rc
+            .try_borrow()
+            .map(|tb| tb.shell_hook_msg)
+            .unwrap_or(0);
+        if shell_hook_msg != 0 && msg == shell_hook_msg {
             let event = (wparam.0 & 0x7FFF) as u32;
             match event {
-                HSHELL_TASKMAN => (tb.callbacks.on_toggle_start)(hwnd),
+                HSHELL_TASKMAN => {
+                    let cb = state_rc
+                        .try_borrow()
+                        .ok()
+                        .map(|tb| Rc::clone(&tb.callbacks.on_toggle_start));
+                    if let Some(f) = cb {
+                        f(hwnd);
+                    }
+                }
                 HSHELL_WINDOWCREATED
                 | HSHELL_WINDOWDESTROYED
                 | HSHELL_WINDOWACTIVATED
-                | HSHELL_REDRAW => tb.refresh_windows(),
+                | HSHELL_REDRAW => {
+                    if let Ok(mut tb) = state_rc.try_borrow_mut() {
+                        tb.refresh_windows();
+                    }
+                }
                 _ => {}
             }
             return LRESULT(0);
         }
         match msg {
             WM_ERASEBKGND => {
-                if tb.theme.use_custom_chrome() {
-                    let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
-                    let mut rc = RECT::default();
-                    // SAFETY: Paints taskbar background surface using temporary brush.
-                    unsafe {
-                        let _ = GetClientRect(hwnd, &mut rc);
-                        let brush = CreateSolidBrush(COLORREF(tb.theme.colors.chrome_bg.0));
-                        let _ = FillRect(hdc, &rc, brush);
-                        let _ = DeleteObject(brush);
+                if let Ok(tb) = state_rc.try_borrow() {
+                    if tb.theme.use_custom_chrome() {
+                        let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+                        let mut rc = RECT::default();
+                        // SAFETY: Paints taskbar background surface using temporary brush.
+                        unsafe {
+                            let _ = GetClientRect(hwnd, &mut rc);
+                            let brush = CreateSolidBrush(COLORREF(tb.theme.colors.chrome_bg.0));
+                            let _ = FillRect(hdc, &rc, brush);
+                            let _ = DeleteObject(brush);
+                        }
+                        return LRESULT(1);
                     }
-                    return LRESULT(1);
                 }
             }
-            WM_COPYDATA => return tb.handle_copy_data(lparam),
+            WM_COPYDATA => {
+                if let Ok(mut tb) = state_rc.try_borrow_mut() {
+                    return tb.handle_copy_data(lparam);
+                }
+            }
             WM_COMMAND => {
-                tb.handle_command(wparam.0 & 0xFFFF);
+                let id = wparam.0 & 0xFFFF;
+                // Extract callbacks before invoking to avoid holding `RefCell` across modal UI.
+                let cb_action = state_rc.try_borrow().ok().and_then(|tb| match id {
+                    ID_TB_START => {
+                        Some((Some(Rc::clone(&tb.callbacks.on_toggle_start)), None, None))
+                    }
+                    ID_TB_RUN => Some((None, Some(Rc::clone(&tb.callbacks.on_open_run)), None)),
+                    ID_TB_SHOW_DESKTOP => {
+                        Some((None, None, Some(Rc::clone(&tb.callbacks.on_show_desktop))))
+                    }
+                    _ => None,
+                });
+                if let Some((start_cb, run_cb, desk_cb)) = cb_action {
+                    if let Some(f) = start_cb {
+                        f(hwnd);
+                    } else if let Some(f) = run_cb {
+                        f(hwnd);
+                    } else if let Some(f) = desk_cb {
+                        f();
+                    }
+                } else if let Ok(mut tb) = state_rc.try_borrow_mut() {
+                    tb.handle_command(id);
+                }
                 return LRESULT(0);
             }
             WM_CONTEXTMENU => {
-                tb.handle_context_menu(HWND(wparam.0 as *mut _));
+                let source_hwnd = HWND(wparam.0 as *mut _);
+                enum CtxKind {
+                    QuickLink(Rc<dyn Fn(HWND)>),
+                    WindowBtn(HWND),
+                    TrayIcon(TrayIconState),
+                    Background,
+                }
+                let kind = state_rc.try_borrow().ok().map(|tb| {
+                    if source_hwnd == tb.start_btn {
+                        CtxKind::QuickLink(Rc::clone(&tb.callbacks.on_quick_link))
+                    } else if let Some((_, info)) =
+                        tb.window_buttons.iter().find(|(b, _)| *b == source_hwnd)
+                    {
+                        CtxKind::WindowBtn(info.hwnd)
+                    } else if let Some((_, icon)) =
+                        tb.tray_buttons.iter().find(|(b, _)| *b == source_hwnd)
+                    {
+                        CtxKind::TrayIcon(icon.clone())
+                    } else {
+                        CtxKind::Background
+                    }
+                });
+                if let Some(k) = kind {
+                    match k {
+                        CtxKind::QuickLink(f) => f(hwnd),
+                        CtxKind::WindowBtn(target) => show_window_button_menu(hwnd, target),
+                        CtxKind::TrayIcon(icon) => forward_tray_callback(&icon, true),
+                        CtxKind::Background => show_taskbar_settings_menu_modal(&state_rc),
+                    }
+                }
                 return LRESULT(0);
             }
             WM_TIMER => {
-                if wparam.0 == TIMER_CLOCK_AND_SENSORS {
-                    tb.refresh_sensors();
-                } else if wparam.0 == TIMER_WINDOW_SYNC {
-                    tb.prune_dead_tray_icons();
-                    tb.refresh_windows();
+                if let Ok(mut tb) = state_rc.try_borrow_mut() {
+                    if wparam.0 == TIMER_CLOCK_AND_SENSORS {
+                        tb.refresh_sensors();
+                    } else if wparam.0 == TIMER_WINDOW_SYNC {
+                        tb.prune_dead_tray_icons();
+                        tb.refresh_windows();
+                    }
                 }
                 return LRESULT(0);
             }
             WM_POWERBROADCAST | WM_INPUTLANGCHANGE => {
-                tb.refresh_sensors();
-                return LRESULT(0);
-            }
-            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
-                tb.theme = detect_theme();
-                tb.apply_taskbar_style_live();
-                // SAFETY: Repaints taskbar with refreshed theme colors.
-                unsafe {
-                    let _ = InvalidateRect(hwnd, None, true);
+                if let Ok(mut tb) = state_rc.try_borrow_mut() {
+                    tb.refresh_sensors();
                 }
                 return LRESULT(0);
             }
-            WM_NCDESTROY => {
-                // SAFETY: Cleans up timers, GDI font, owned `TaskbarWindow`, and exits shell message loop.
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+                if let Ok(mut tb) = state_rc.try_borrow_mut() {
+                    tb.theme = detect_theme();
+                    tb.apply_taskbar_style_live();
+                }
+                // SAFETY: Repaints taskbar with refreshed theme colors.
                 unsafe {
-                    let _ = KillTimer(hwnd, TIMER_CLOCK_AND_SENSORS);
-                    let _ = KillTimer(hwnd, TIMER_WINDOW_SYNC);
-                    delete_font(tb.font);
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    drop(Box::from_raw(raw as *mut TaskbarWindow));
-                    PostQuitMessage(0);
+                    let _ = InvalidateRect(hwnd, None, true);
                 }
                 return LRESULT(0);
             }

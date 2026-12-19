@@ -70,5 +70,46 @@ fn test_virtual_listview_accepts_1m_items_instantly() {
         "LVM_SETITEMCOUNT(1_000_000) took {elapsed:?} (>= 10ms)"
     );
 
+    let mut sel = explorer_core::SelectionSet::new(1_000_000);
+    sel.select_all();
+    lv.sync_selection_from_set(&sel);
+    let count_start = Instant::now();
+    let count = lv.selected_count();
+    let count_elapsed = count_start.elapsed();
+    assert_eq!(count, 1_000_000);
+    assert!(
+        count_elapsed.as_millis() < 10,
+        "selected_count() at 1M rows took {count_elapsed:?} (>= 10ms)"
+    );
+
     destroy_window(parent);
+}
+
+#[test]
+fn test_windows_shell_op_copy_on_fresh_worker_thread() {
+    use explorer_core::FileOpBackend;
+    use explorer_win32::shell_ops::WindowsShellOpBackend;
+    use windows::Win32::Foundation::HWND;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src_dir = tmp.path().join("src");
+    let dst_dir = tmp.path().join("dst");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+    let src_file = src_dir.join("hello.txt");
+    std::fs::write(&src_file, b"hello worker com").unwrap();
+
+    let dst_clone = dst_dir.clone();
+    let src_clone = src_file.clone();
+    std::thread::spawn(move || {
+        // Fresh thread with NO outer ComStaGuard — reproduces ExplorerWindow::spawn_file_op.
+        let backend = WindowsShellOpBackend::new(HWND::default());
+        backend
+            .copy(&[src_clone], &dst_clone)
+            .expect("IFileOperation copy on fresh worker thread must succeed");
+    })
+    .join()
+    .expect("worker thread panicked");
+
+    assert!(dst_dir.join("hello.txt").is_file());
 }

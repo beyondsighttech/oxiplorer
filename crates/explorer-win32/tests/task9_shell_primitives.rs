@@ -8,7 +8,7 @@ use explorer_win32::window::{to_wide, ComStaGuard};
 use windows::core::PCWSTR;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_WRITE, REG_BINARY, REG_OPTION_NON_VOLATILE, REG_SZ,
+    KEY_WRITE, REG_BINARY, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 
 struct RegCleanupGuard {
@@ -23,14 +23,20 @@ impl Drop for RegCleanupGuard {
     }
 }
 
-fn write_reg_sz(subkey: &str, name: &str, value: &str) {
+fn write_reg_string(
+    subkey: &str,
+    name: &str,
+    value: &str,
+    val_type: windows::Win32::System::Registry::REG_VALUE_TYPE,
+) {
     let sk = to_wide(subkey);
     let nm = to_wide(name);
     let val = to_wide(value);
+    // SAFETY: `val` is a valid UTF-16 Vec<u16>; viewing its byte representation is sound.
     let bytes: &[u8] =
         unsafe { std::slice::from_raw_parts(val.as_ptr().cast::<u8>(), val.len() * 2) };
     let mut hkey = HKEY::default();
-    // SAFETY: Creates/opens isolated test subkey and writes REG_SZ value, closing handle below.
+    // SAFETY: Creates/opens isolated test subkey and writes string value, closing handle below.
     unsafe {
         RegCreateKeyExW(
             HKEY_CURRENT_USER,
@@ -45,11 +51,15 @@ fn write_reg_sz(subkey: &str, name: &str, value: &str) {
         )
         .ok()
         .expect("RegCreateKeyExW");
-        RegSetValueExW(hkey, PCWSTR(nm.as_ptr()), 0, REG_SZ, Some(bytes))
+        RegSetValueExW(hkey, PCWSTR(nm.as_ptr()), 0, val_type, Some(bytes))
             .ok()
             .expect("RegSetValueExW");
         let _ = RegCloseKey(hkey);
     }
+}
+
+fn write_reg_sz(subkey: &str, name: &str, value: &str) {
+    write_reg_string(subkey, name, value, REG_SZ);
 }
 
 fn write_reg_binary(subkey: &str, name: &str, data: &[u8]) {
@@ -125,6 +135,12 @@ fn test_collect_startup_items_respects_startup_approved() {
 
     write_reg_sz(&run_key, "EnabledApp", r"C:\Windows\notepad.exe");
     write_reg_sz(&run_key, "DisabledApp", r"C:\Windows\calc.exe");
+    write_reg_string(
+        &run_key,
+        "ExpandedApp",
+        r"%SystemRoot%\notepad.exe",
+        REG_EXPAND_SZ,
+    );
 
     let mut approved_bytes = [0u8; 12];
     approved_bytes[0] = 0x02; // Enabled
@@ -135,7 +151,23 @@ fn test_collect_startup_items_respects_startup_approved() {
     write_reg_binary(&approved_key, "DisabledApp", &disabled_bytes);
 
     let items = collect_startup_items_from_subkey(true, &run_key, &approved_key);
-    assert_eq!(items.len(), 1, "expected only approved item: {items:?}");
-    assert_eq!(items[0].name, "EnabledApp");
-    assert_eq!(items[0].command, r"C:\Windows\notepad.exe");
+    assert_eq!(items.len(), 2, "expected 2 approved items: {items:?}");
+    let enabled = items
+        .iter()
+        .find(|i| i.name == "EnabledApp")
+        .expect("EnabledApp");
+    assert_eq!(enabled.command, r"C:\Windows\notepad.exe");
+    let expanded = items
+        .iter()
+        .find(|i| i.name == "ExpandedApp")
+        .expect("ExpandedApp");
+    assert!(
+        !expanded.command.contains("%SystemRoot%")
+            && expanded
+                .command
+                .to_ascii_lowercase()
+                .ends_with("notepad.exe"),
+        "expected REG_EXPAND_SZ to expand %SystemRoot%, got {:?}",
+        expanded.command
+    );
 }

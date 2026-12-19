@@ -14,6 +14,7 @@ use windows::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
     SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
+use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegEnumValueW, RegGetValueW, RegOpenKeyExW, HKEY,
@@ -122,7 +123,12 @@ pub fn collect_startup_items_from_subkey(
         for chunk in data_buf[..wide_units * 2].chunks_exact(2) {
             wide_cmd.push(u16::from_le_bytes([chunk[0], chunk[1]]));
         }
-        let command = from_wide(&wide_cmd);
+        let raw_command = from_wide(&wide_cmd);
+        let command = if vt == REG_EXPAND_SZ {
+            expand_env_strings(&raw_command)
+        } else {
+            raw_command
+        };
         if name.is_empty() || command.trim().is_empty() {
             continue;
         }
@@ -201,38 +207,60 @@ pub fn run_logon_startup_once() -> usize {
         }
     }
 
-    // Also launch enabled items from User & Common Startup folders.
-    let startup_dirs = [
-        std::env::var_os("APPDATA").map(|p| {
-            PathBuf::from(p)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs")
-                .join("Startup")
-        }),
-        std::env::var_os("ProgramData").map(|p| {
-            PathBuf::from(p)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs")
-                .join("Startup")
-        }),
+    // Also launch enabled items from User & Common Startup folders, respecting StartupApproved\StartupFolder.
+    let startup_dirs: [(bool, Option<PathBuf>); 2] = [
+        (
+            true,
+            std::env::var_os("APPDATA").map(|p| {
+                PathBuf::from(p)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs")
+                    .join("Startup")
+            }),
+        ),
+        (
+            false,
+            std::env::var_os("ProgramData").map(|p| {
+                PathBuf::from(p)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs")
+                    .join("Startup")
+            }),
+        ),
     ];
 
-    for dir in startup_dirs.into_iter().flatten() {
+    const STARTUP_FOLDER_APPROVED: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder";
+    for (is_hkcu, maybe_dir) in startup_dirs {
+        let Some(dir) = maybe_dir else {
+            continue;
+        };
+        let root = if is_hkcu {
+            HKEY_CURRENT_USER
+        } else {
+            HKEY_LOCAL_MACHINE
+        };
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;
         };
         for entry in rd.filter_map(Result::ok) {
             let path = entry.path();
-            if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case("desktop.ini"))
-            {
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
+            };
+            if file_name.eq_ignore_ascii_case("desktop.ini") {
+                continue;
+            }
+            if let Some(approved_bytes) =
+                read_binary_value(root, STARTUP_FOLDER_APPROVED, file_name)
+            {
+                if !is_startup_approved(&approved_bytes) {
+                    continue;
+                }
             }
             if shell_execute(HWND::default(), &path, None, None).is_ok() {
                 launched += 1;
@@ -374,11 +402,28 @@ fn delete_hkcu_value(subkey: &str, name: &str) {
     }
     .is_ok()
     {
+        // SAFETY: `hkey` was opened above; deletes value and closes handle.
         unsafe {
             let _ = RegDeleteValueW(hkey, PCWSTR(nm.as_ptr()));
             let _ = RegCloseKey(hkey);
         }
     }
+}
+
+fn expand_env_strings(input: &str) -> String {
+    let wide = to_wide(input);
+    // SAFETY: Queries required buffer size for `ExpandEnvironmentStringsW`.
+    let needed = unsafe { ExpandEnvironmentStringsW(PCWSTR(wide.as_ptr()), None) };
+    if needed == 0 {
+        return input.to_string();
+    }
+    let mut out = vec![0u16; needed as usize];
+    // SAFETY: Writes expanded UTF-16 string into `out`.
+    let written = unsafe { ExpandEnvironmentStringsW(PCWSTR(wide.as_ptr()), Some(&mut out)) };
+    if written == 0 {
+        return input.to_string();
+    }
+    from_wide(&out[..(written as usize).min(out.len())])
 }
 
 fn launch_command_line(cmd: &str) -> bool {

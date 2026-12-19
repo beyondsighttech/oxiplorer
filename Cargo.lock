@@ -137,10 +137,14 @@ name = "explorer-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "crossbeam-channel",
  "explorer-core",
  "explorer-win32",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
+ "windows",
+ "windows-core",
  "winresource",
 ]
 
@@ -162,8 +166,13 @@ dependencies = [
 name = "explorer-win32"
 version = "0.1.0"
 dependencies = [
+ "crossbeam-channel",
  "explorer-core",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror",
+ "windows",
  "windows-core",
 ]
 
