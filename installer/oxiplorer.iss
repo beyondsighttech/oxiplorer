@@ -1,7 +1,7 @@
-; OxiPlorer Windows Installer Script for Inno Setup 6
+; OxiPlorer Windows Installer Script for Inno Setup 6 / 7
 ; Build locally:
 ;   cargo build --release
-;   "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\oxiplorer.iss
+;   "C:\Program Files\Inno Setup 7\ISCC.exe" installer\oxiplorer.iss
 ; Override version from CI:
 ;   ISCC.exe /DAppVersion=0.1.0 installer\oxiplorer.iss
 

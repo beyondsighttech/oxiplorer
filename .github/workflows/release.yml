@@ -41,9 +41,18 @@ jobs:
       - name: Compile Inno Setup installer
         shell: pwsh
         run: |
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
+          $iscc = @(
+            "C:\Program Files\Inno Setup 7\ISCC.exe",
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
             choco install innosetup --no-progress -y
+            $iscc = @(
+              "C:\Program Files\Inno Setup 7\ISCC.exe",
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           & $iscc "/DAppVersion=${{ steps.ver.outputs.version }}" installer\oxiplorer.iss
           Compress-Archive -Path target\release\oxiplorer.exe,README.md,LICENSE -DestinationPath "target\installer\OxiPlorer-${{ steps.ver.outputs.version }}-portable-x64.zip" -Force
