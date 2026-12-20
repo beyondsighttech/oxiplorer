@@ -130,10 +130,31 @@ fn test_shell_switcher_isolated_registry_roundtrip_and_rollback() {
         .as_deref()
         .is_some_and(|v| v.contains("--shell")));
 
-    // Opt-in default explorer folder/directory/drive registration.
+    // Opt-in default explorer folder/directory/drive + Win+E CLSID registration.
     set_default_explorer(&paths, &current_exe).expect("set_default_explorer");
     let with_default = query_shell_status(&paths).expect("query with default");
     assert!(with_default.is_default_explorer);
+    assert_eq!(
+        read_sz(
+            &format!(r"{}\Folder\shell\open\command", paths.classes_prefix),
+            "DelegateExecute"
+        )
+        .as_deref(),
+        Some(""),
+        "Folder\\shell\\open\\command must clear DelegateExecute to shadow HKLM"
+    );
+    assert_eq!(
+        read_sz(
+            &format!(
+                r"{}\CLSID\{{52205fd8-5dfb-447d-801a-d0b52f2e83e1}}\shell\opennewwindow\command",
+                paths.classes_prefix
+            ),
+            "DelegateExecute"
+        )
+        .as_deref(),
+        Some(""),
+        "Win+E CLSID handler must clear DelegateExecute"
+    );
 
     // Also test non-existent exe refusal for set_default_explorer.
     assert!(set_default_explorer(&paths, Path::new(r"Z:\nonexistent\rexplorer.exe")).is_err());
@@ -144,6 +165,17 @@ fn test_shell_switcher_isolated_registry_roundtrip_and_rollback() {
     let after = query_shell_status(&paths).expect("query after rollback");
     assert!(!after.is_rexplorer_shell);
     assert!(!after.is_default_explorer);
+    assert_eq!(
+        read_sz(
+            &format!(
+                r"{}\CLSID\{{52205fd8-5dfb-447d-801a-d0b52f2e83e1}}\shell\opennewwindow\command",
+                paths.classes_prefix
+            ),
+            "DelegateExecute"
+        ),
+        None,
+        "Win+E CLSID override must be removed on rollback"
+    );
     assert_eq!(after.shell_value, None);
     assert_eq!(
         read_sz(&paths.winlogon_subkey, "KeepMe").as_deref(),

@@ -142,6 +142,10 @@ fn main() -> Result<()> {
             return res;
         }
         CliCommand::DelegateClsid(clsid) => {
+            if let Some(native_loc) = clsid_to_native_location(clsid) {
+                let _com = ComStaGuard::init()?;
+                return run_standalone_explorer_loc(native_loc, None, false, false);
+            }
             let _com = ComStaGuard::init()?;
             let _ = shell_execute(
                 HWND::default(),
@@ -220,18 +224,47 @@ fn run_cli_subcommand(cmd: &CliCommand) -> Result<()> {
     Ok(())
 }
 
+fn clsid_to_native_location(clsid: &str) -> Option<Location> {
+    let lower = clsid.trim().to_ascii_lowercase();
+    if lower.contains("20d04fe0-3aea-1069-a2d8-08002b30309d") {
+        // This PC
+        Some(Location::ThisPc)
+    } else if lower.contains("645ff040-5081-101b-9f08-00aa002f954e") {
+        // Recycle Bin
+        Some(Location::RecycleBin)
+    } else if lower.contains("f02c1a0d-be21-4350-88b0-7367fc96ef3c") {
+        // Network
+        Some(Location::Network)
+    } else if lower.contains("679f85cb-0220-4080-b29b-5540cc05aab6")
+        || lower.contains("f874310e-b6b7-47dc-bc84-b9e6b38f5903")
+    {
+        // Quick Access / Home
+        Some(Location::QuickAccess)
+    } else {
+        None
+    }
+}
+
 fn run_standalone_explorer(
     location: Option<PathBuf>,
     select: Option<PathBuf>,
     new_window: bool,
     synthetic_1m: bool,
 ) -> Result<()> {
+    let initial_loc = location.clone().map_or_else(
+        || {
+            std::env::var_os("USERPROFILE")
+                .map(|h| Location::Path(PathBuf::from(h)))
+                .unwrap_or(Location::ThisPc)
+        },
+        Location::Path,
+    );
     let pipe_name = pipe_name_for_current_user(false);
 
     // Single-instance IPC: forward path to running instance unless `--new-window` or `--synthetic-1m`.
     if !new_window && !synthetic_1m {
         let msg = IpcMessage::OpenPath {
-            path: location.clone(),
+            path: location,
             select: select.clone(),
             new_window: false,
         };
@@ -240,19 +273,21 @@ fn run_standalone_explorer(
         }
     }
 
+    run_standalone_explorer_loc(initial_loc, select, new_window, synthetic_1m)
+}
+
+fn run_standalone_explorer_loc(
+    initial_loc: Location,
+    select: Option<PathBuf>,
+    _new_window: bool,
+    synthetic_1m: bool,
+) -> Result<()> {
+    let pipe_name = pipe_name_for_current_user(false);
     let config = Rc::new(RefCell::new(AppConfig::load(
         &AppConfig::default_config_path(),
     )));
     set_quit_on_last_close(true);
 
-    let initial_loc = location.map_or_else(
-        || {
-            std::env::var_os("USERPROFILE")
-                .map(|h| Location::Path(PathBuf::from(h)))
-                .unwrap_or(Location::ThisPc)
-        },
-        Location::Path,
-    );
     let select_name = select
         .as_ref()
         .and_then(|p| p.file_name())
