@@ -26,15 +26,18 @@ use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, HF
 use windows::Win32::UI::Controls::EM_SETCUEBANNER;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, SetFocus, VK_APPS, VK_DOWN, VK_ESCAPE, VK_F10, VK_RETURN, VK_SHIFT,
+    VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IsChild,
-    SendMessageW, SetWindowLongPtrW, TrackPopupMenuEx, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA,
-    HMENU, LBN_DBLCLK, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
-    MF_STRING, MSG, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_NCDESTROY, WM_SETFONT, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GetClientRect, GetCursorPos, GetNextDlgTabItem, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextW, IsChild, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    TrackPopupMenuEx, BM_CLICK, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, LBN_DBLCLK,
+    LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, MF_STRING, MSG,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_NCDESTROY, WM_SETFOCUS, WM_SETFONT, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_CONTROLPARENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 use crate::dialogs::confirm_destructive_action;
@@ -139,7 +142,7 @@ impl StartMenuWindow {
         // SAFETY: Creates accessible Start Menu popup window.
         let Ok(hwnd) = (unsafe {
             CreateWindowExW(
-                WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0),
+                WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_CONTROLPARENT.0),
                 PCWSTR(cls.as_ptr()),
                 PCWSTR(title.as_ptr()),
                 WINDOW_STYLE(WS_POPUP.0 | WS_VISIBLE.0 | WS_BORDER.0 | WS_CLIPCHILDREN.0),
@@ -361,8 +364,9 @@ impl StartMenuWindow {
             }
         }
 
-        // SAFETY: Applies font and focuses Search Edit immediately on open.
+        // SAFETY: Brings Start Menu to foreground, applies font, and focuses Search Edit immediately.
         unsafe {
+            let _ = SetForegroundWindow(hwnd);
             let _ = SendMessageW(search_edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
             let _ = SendMessageW(results_list, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
             let _ = SetFocus(search_edit);
@@ -541,6 +545,16 @@ pub fn handle_start_menu_key(msg: &MSG) -> bool {
     let shift = unsafe { (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 };
     let focused = unsafe { GetFocus() };
 
+    if vk == VK_TAB.0 {
+        // SAFETY: Moves keyboard focus across all WS_TABSTOP controls inside Start Menu.
+        if let Ok(next) = unsafe { GetNextDlgTabItem(start_hwnd, focused, shift) } {
+            if !next.0.is_null() {
+                // SAFETY: Focuses next Start Menu control.
+                let _ = unsafe { SetFocus(next) };
+                return true;
+            }
+        }
+    }
     if vk == VK_ESCAPE.0 {
         // SAFETY: Closes Start Menu on Escape; no `RefCell` borrow held.
         let _ = unsafe { DestroyWindow(start_hwnd) };
@@ -551,8 +565,13 @@ pub fn handle_start_menu_key(msg: &MSG) -> bool {
         let _ = unsafe { SetFocus(results_list) };
         return true;
     }
-    if vk == VK_RETURN.0 && (focused == search_edit || focused == results_list) {
-        launch_selected_and_close(&state_rc, false);
+    if vk == VK_RETURN.0 {
+        if focused == search_edit || focused == results_list {
+            launch_selected_and_close(&state_rc, false);
+        } else if focused != start_hwnd {
+            // SAFETY: Activates focused Start Menu button (Places, Style switch, Power) on Enter.
+            let _ = unsafe { SendMessageW(focused, BM_CLICK, WPARAM(0), LPARAM(0)) };
+        }
         return true;
     }
     if vk == VK_APPS.0 || (shift && vk == VK_F10.0) {
@@ -741,6 +760,13 @@ unsafe extern "system" fn start_menu_proc(
 
     if let Some(state_rc) = clone_start_state(hwnd) {
         match msg {
+            WM_SETFOCUS => {
+                if let Ok(menu) = state_rc.try_borrow() {
+                    // SAFETY: Moves Start Menu focus into Search Edit for immediate typing/screen-reader speech.
+                    let _ = unsafe { SetFocus(menu.search_edit) };
+                }
+                return LRESULT(0);
+            }
             WM_ERASEBKGND => {
                 if let Ok(menu) = state_rc.try_borrow() {
                     if menu.theme.use_custom_chrome() {

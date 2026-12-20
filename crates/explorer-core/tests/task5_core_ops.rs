@@ -97,6 +97,7 @@ fn test_config_json_roundtrip() {
         },
         start_menu_style: StartMenuStyle::ClassicWin7,
         taskbar_style: TaskbarStyle::Uncluttered,
+        ..AppConfig::default()
     };
 
     cfg.save(&cfg_path).expect("save config");
@@ -187,6 +188,22 @@ fn test_cli_parse_select_quotes_commas_and_clsid_delegation() {
     assert_eq!(
         parse_cli_args(["rexplorer.exe", "--unset-default-explorer"].map(String::from)),
         CliCommand::UnsetDefaultExplorer
+    );
+    assert_eq!(
+        parse_cli_args(["oxiplorer.exe", "--help"].map(String::from)),
+        CliCommand::Help
+    );
+    assert_eq!(
+        parse_cli_args(["oxiplorer.exe", "-h"].map(String::from)),
+        CliCommand::Help
+    );
+    assert_eq!(
+        parse_cli_args(["oxiplorer.exe", "--version"].map(String::from)),
+        CliCommand::Version
+    );
+    assert_eq!(
+        parse_cli_args(["oxiplorer.exe", "--check-update"].map(String::from)),
+        CliCommand::CheckUpdate
     );
 
     let synth =
@@ -305,4 +322,94 @@ fn test_zip_compress_extract_and_zipslip_guard() {
     let err = extract_zip(&evil_zip, &evil_out, &cancel, &mut |_, _| {});
     assert!(err.is_err(), "Zip-Slip archive must fail cleanly");
     assert!(!dir.path().join("escape.txt").exists());
+}
+
+#[test]
+fn test_multi_format_archive_detect_compress_and_extract() {
+    use explorer_core::{
+        compress_archive, detect_archive_format, extract_archive, is_archive_path, ArchiveFormat,
+        CompressionLevel,
+    };
+
+    assert_eq!(
+        detect_archive_format(std::path::Path::new("a.7z")),
+        Some(ArchiveFormat::SevenZip)
+    );
+    assert_eq!(
+        detect_archive_format(std::path::Path::new("a.rar")),
+        Some(ArchiveFormat::Rar)
+    );
+    assert_eq!(
+        detect_archive_format(std::path::Path::new("disc.iso")),
+        Some(ArchiveFormat::Iso)
+    );
+    assert_eq!(
+        detect_archive_format(std::path::Path::new("pkg.tar.gz")),
+        Some(ArchiveFormat::TarGz)
+    );
+    assert_eq!(
+        detect_archive_format(std::path::Path::new("pkg.tar.zst")),
+        Some(ArchiveFormat::TarZst)
+    );
+    assert!(is_archive_path(std::path::Path::new("movie.RAR")));
+    assert!(!is_archive_path(std::path::Path::new("notes.txt")));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("bundle");
+    fs::create_dir_all(src.join("sub")).unwrap();
+    fs::write(src.join("hello.txt"), b"multi-format-payload").unwrap();
+    fs::write(src.join("sub").join("data.bin"), b"0123456789").unwrap();
+
+    let cancel = AtomicBool::new(false);
+    for (fmt, ext) in [
+        (ArchiveFormat::Zip, "zip"),
+        (ArchiveFormat::SevenZip, "7z"),
+        (ArchiveFormat::TarGz, "tar.gz"),
+        (ArchiveFormat::TarZst, "tar.zst"),
+        (ArchiveFormat::Iso, "iso"),
+    ] {
+        let out_archive = dir.path().join(format!("test_pack.{ext}"));
+        compress_archive(
+            std::slice::from_ref(&src),
+            &out_archive,
+            fmt,
+            CompressionLevel::Normal,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap_or_else(|e| panic!("compress {fmt:?} failed: {e}"));
+        assert!(out_archive.is_file(), "archive missing for {fmt:?}");
+
+        let extract_dir = dir.path().join(format!("out_{ext}"));
+        extract_archive(&out_archive, &extract_dir, &cancel, &mut |_, _| {})
+            .unwrap_or_else(|e| panic!("extract {fmt:?} failed: {e}"));
+        let found_hello = walk_find_ci(&extract_dir, "hello.txt");
+        assert!(
+            found_hello.is_some(),
+            "hello.txt not found after extracting {fmt:?} into {}",
+            extract_dir.display()
+        );
+        assert_eq!(
+            fs::read(found_hello.unwrap()).unwrap(),
+            b"multi-format-payload"
+        );
+    }
+}
+
+fn walk_find_ci(root: &std::path::Path, target_name: &str) -> Option<PathBuf> {
+    for entry in fs::read_dir(root).ok()?.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if let Some(found) = walk_find_ci(&p, target_name) {
+                return Some(found);
+            }
+        } else if p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(target_name))
+        {
+            return Some(p);
+        }
+    }
+    None
 }

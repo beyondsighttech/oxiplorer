@@ -1,0 +1,58 @@
+name: Release Windows Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Extract version
+        id: ver
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -match '^v(.+)$') {
+            $version = $Matches[1]
+          } else {
+            $cargo = Get-Content Cargo.toml -Raw
+            $version = ([regex]::Match($cargo, '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Run tests
+        run: cargo test --workspace -- --test-threads=1 --skip stress_1m_virtual --skip test_uia_
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Compile Inno Setup installer
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+          }
+          & $iscc "/DAppVersion=${{ steps.ver.outputs.version }}" installer\oxiplorer.iss
+          Compress-Archive -Path target\release\oxiplorer.exe,README.md,LICENSE -DestinationPath "target\installer\OxiPlorer-${{ steps.ver.outputs.version }}-portable-x64.zip" -Force
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            target/installer/OxiPlorer-Setup-*.exe
+            target/installer/OxiPlorer-*-portable-x64.zip

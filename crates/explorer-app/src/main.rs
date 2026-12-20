@@ -3,12 +3,12 @@
 #![windows_subsystem = "windows"]
 
 mod address_bar;
-mod command_bar;
 mod desktop_window;
 mod dialogs;
 mod explorer_window;
 mod quick_link;
 mod run_dialog;
+mod settings_dialog;
 mod shell_session;
 mod start_menu;
 mod tab_bar;
@@ -30,9 +30,13 @@ use explorer_win32::shell_switch::{
     uninstall_shell, unset_default_explorer, ShellRegistryPaths,
 };
 use explorer_win32::window::ComStaGuard;
+use std::io::Write;
 use tracing_subscriber::EnvFilter;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_UNKNOWN};
+use windows::Win32::System::Console::{
+    AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PostMessageW, TranslateMessage, MSG, WM_APP,
 };
@@ -46,8 +50,44 @@ use crate::shell_session::ShellSession;
 const WM_APP_IPC_WAKE: u32 = WM_APP + 100;
 
 fn attach_parent_console_for_cli() {
-    // SAFETY: Best-effort attach to invoking terminal so CLI subcommands print cleanly (Ruling R4).
-    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    // Only attach to parent console when stdout is not already redirected to a pipe/file,
+    // so piped/captured output in scripts and terminals both work reliably (Ruling R4).
+    // SAFETY: Standard Win32 handle/type query and optional parent console attachment.
+    unsafe {
+        let already_redirected = GetStdHandle(STD_OUTPUT_HANDLE)
+            .ok()
+            .is_some_and(|h| !h.is_invalid() && GetFileType(h) != FILE_TYPE_UNKNOWN);
+        if !already_redirected {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+fn print_cli_help() {
+    println!(
+        "OxiPlorer v{} — Native Rust Windows File Explorer & Shell\n\
+         \n\
+         USAGE:\n\
+         \toxiplorer.exe [OPTIONS] [PATH]\n\
+         \n\
+         OPTIONS:\n\
+         \t-h, --help                 Print this help message and exit\n\
+         \t-v, --version              Print version and exit\n\
+         \t--new-window, /n           Open in a new File Explorer window\n\
+         \t/select,<PATH>             Open parent folder and select PATH\n\
+         \t--synthetic-1m             Load 1,000,000 virtual rows for stress/UIA testing\n\
+         \t--shell                    Run full Windows Desktop + Taskbar + Start Menu shell\n\
+         \t--shell --preview          Safe side-by-side shell preview (no registry edits)\n\
+         \t--shell-install            Install OxiPlorer as per-user HKCU Windows shell\n\
+         \t--shell-uninstall          Remove per-user HKCU Winlogon Shell override\n\
+         \t--shell-status             Show current HKCU shell & default-explorer status\n\
+         \t--restore-windows-shell    Restore Windows Explorer shell immediately\n\
+         \t--set-default-explorer     Register as per-user default folder handler\n\
+         \t--unset-default-explorer   Remove per-user default folder handler\n\
+         \t--check-update             Check GitHub Releases for a newer version",
+        explorer_core::version()
+    );
+    let _ = std::io::stdout().flush();
 }
 
 fn main() -> Result<()> {
@@ -55,6 +95,41 @@ fn main() -> Result<()> {
 
     // CLI management subcommands attach to parent console, execute, and exit immediately.
     match &cmd {
+        CliCommand::Help => {
+            attach_parent_console_for_cli();
+            print_cli_help();
+            return Ok(());
+        }
+        CliCommand::Version => {
+            attach_parent_console_for_cli();
+            println!("OxiPlorer v{}", explorer_core::version());
+            let _ = std::io::stdout().flush();
+            return Ok(());
+        }
+        CliCommand::CheckUpdate => {
+            attach_parent_console_for_cli();
+            let repo = explorer_core::resolve_update_repo();
+            let current = explorer_core::version();
+            match explorer_core::check_github_update(&repo, current) {
+                Ok(explorer_core::UpdateStatus::UpToDate { current }) => {
+                    println!("OxiPlorer v{current} is up to date ({repo}).");
+                }
+                Ok(explorer_core::UpdateStatus::UpdateAvailable(info)) => {
+                    println!(
+                        "Update available: v{} (current v{current})\nRelease page: {}",
+                        info.version, info.html_url
+                    );
+                    if let Some(url) = info.installer_url {
+                        println!("Installer: {url}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Update check failed ({repo}): {e}");
+                }
+            }
+            let _ = std::io::stdout().flush();
+            return Ok(());
+        }
         CliCommand::ShellInstall
         | CliCommand::ShellUninstall
         | CliCommand::ShellStatus
@@ -62,7 +137,9 @@ fn main() -> Result<()> {
         | CliCommand::SetDefaultExplorer
         | CliCommand::UnsetDefaultExplorer => {
             attach_parent_console_for_cli();
-            return run_cli_subcommand(&cmd);
+            let res = run_cli_subcommand(&cmd);
+            let _ = std::io::stdout().flush();
+            return res;
         }
         CliCommand::DelegateClsid(clsid) => {
             let _com = ComStaGuard::init()?;

@@ -155,6 +155,7 @@ impl DesktopWindow {
             s.reload_desktop_items();
         }
 
+        let show_desktop = _config.borrow().show_desktop;
         let ptr = Rc::into_raw(state);
         // SAFETY: Stores owned `Rc<RefCell<DesktopWindow>>` in `GWLP_USERDATA`; reclaimed in `WM_NCDESTROY`.
         unsafe {
@@ -168,10 +169,35 @@ impl DesktopWindow {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(
+                hwnd,
+                if show_desktop {
+                    SW_SHOWNOACTIVATE
+                } else {
+                    windows::Win32::UI::WindowsAndMessaging::SW_HIDE
+                },
+            );
         }
 
         Ok(hwnd)
+    }
+
+    /// Shows or hides the entire Desktop window live (when toggling "Hide Desktop" in Settings).
+    pub fn set_visible(desktop_hwnd: HWND, visible: bool) {
+        if desktop_hwnd.0.is_null() {
+            return;
+        }
+        // SAFETY: Toggles visibility of owned Desktop HWND.
+        unsafe {
+            let _ = ShowWindow(
+                desktop_hwnd,
+                if visible {
+                    SW_SHOWNOACTIVATE
+                } else {
+                    windows::Win32::UI::WindowsAndMessaging::SW_HIDE
+                },
+            );
+        }
     }
 
     /// Toggles Show Desktop (`Win+D`): minimizes open windows or restores the previously minimized set.

@@ -92,6 +92,9 @@ unsafe extern "system" fn enum_taskbar_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
                 | "Windows.UI.Core.CoreWindow"
                 | "RexplorerDesktop"
                 | "RexplorerTaskbar"
+                | "OxiPlorerPreview_TrayWnd"
+                | "OxiPlorerPreview_Desktop"
+                | "OxiPlorerStartMenu"
         ) {
             return BOOL(1);
         }

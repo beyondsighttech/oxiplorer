@@ -37,10 +37,10 @@ impl AddressBar {
     /// Creates all navigation buttons, `"Address bar"` Edit (with `SHAutoComplete`), and
     /// `"Search current folder"` Edit control.
     pub fn create(parent: HWND, theme: &ThemeState, font: HFONT) -> Win32Result<Self> {
-        let back_btn = create_btn(parent, ID_BTN_BACK, "<", "Back")?;
-        let fwd_btn = create_btn(parent, ID_BTN_FORWARD, ">", "Forward")?;
-        let up_btn = create_btn(parent, ID_BTN_UP, "^", "Up")?;
-        let refresh_btn = create_btn(parent, ID_BTN_REFRESH, "R", "Refresh")?;
+        let back_btn = create_btn(parent, ID_BTN_BACK, "\u{2190}", "Back")?;
+        let fwd_btn = create_btn(parent, ID_BTN_FORWARD, "\u{2192}", "Forward")?;
+        let up_btn = create_btn(parent, ID_BTN_UP, "\u{2191}", "Up")?;
+        let refresh_btn = create_btn(parent, ID_BTN_REFRESH, "\u{21BB}", "Refresh")?;
 
         let edit_cls = to_wide("EDIT");
         let empty = to_wide("");

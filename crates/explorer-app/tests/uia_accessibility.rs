@@ -23,8 +23,8 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F6, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
-    SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_CLOSE, WM_KEYDOWN,
+    EnumWindows, GetClassNameW, GetMenu, GetMenuItemCount, GetWindowThreadProcessId,
+    IsWindowVisible, PostMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_CLOSE, WM_KEYDOWN,
 };
 
 static UIA_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -241,11 +241,32 @@ fn test_uia_explorer_controls_and_keyboard_traversal() {
     };
 
     let _tabs = find_ctrl(UIA_TabControlTypeId, "Tabs");
+    let _new_tab = find_ctrl(UIA_ButtonControlTypeId, "New tab");
+    let _close_tab = find_ctrl(UIA_ButtonControlTypeId, "Close tab");
+    let _back = find_ctrl(UIA_ButtonControlTypeId, "Back");
+    let _fwd = find_ctrl(UIA_ButtonControlTypeId, "Forward");
+    let _up = find_ctrl(UIA_ButtonControlTypeId, "Up");
+    let _refresh = find_ctrl(UIA_ButtonControlTypeId, "Refresh");
     let _addr = find_ctrl(UIA_EditControlTypeId, "Address bar");
     let _search = find_ctrl(UIA_EditControlTypeId, "Search current folder");
     let _nav = find_ctrl(UIA_TreeControlTypeId, "Navigation pane");
     let list_el = find_ctrl(UIA_ListControlTypeId, "File list");
     let _status = find_ctrl(UIA_StatusBarControlTypeId, "Status bar");
+
+    // Verify native Win32 menu bar (File, Edit, View, Go, Tools, Help) is attached.
+    // SAFETY: Read-only query of menu bar handle and top-level item count on live window.
+    let menu_count = unsafe {
+        let hmenu = GetMenu(hwnd);
+        assert!(
+            !hmenu.0.is_null(),
+            "Explorer window must expose native menu bar"
+        );
+        GetMenuItemCount(hmenu)
+    };
+    assert_eq!(
+        menu_count, 6,
+        "expected 6 top-level menus (File/Edit/View/Go/Tools/Help)"
+    );
 
     // Verify every direct named control reports a non-empty CurrentName.
     for (ct, name, _) in &children {
@@ -339,10 +360,15 @@ fn test_uia_empty_folder_and_1m_virtual_rows_no_hang() {
         .expect("File list in 1M window")
         .2;
 
-    let grid = wait_grid_row_count(&big_list, 1_000_000, Duration::from_secs(5));
+    let grid = wait_grid_row_count(&big_list, 1_000_000, Duration::from_secs(8));
     let ready_elapsed = start.elapsed();
+    let max_ready = if cfg!(debug_assertions) {
+        Duration::from_secs(8)
+    } else {
+        Duration::from_secs(4)
+    };
     assert!(
-        ready_elapsed < Duration::from_secs(4),
+        ready_elapsed < max_ready,
         "1M synthetic window took too long to expose 1,000,000 UIA rows: {ready_elapsed:?}"
     );
 
@@ -405,6 +431,45 @@ fn test_uia_shell_preview_smoke() {
             .map(|(ct, n, _)| (ct.0, n.as_str()))
             .collect::<Vec<_>>()
     );
+
+    // Verify invoking Start button in `--shell --preview` opens the accessible Start Menu.
+    let start_btn = children
+        .iter()
+        .find(|(ct, name, _)| *ct == UIA_ButtonControlTypeId && name == "Start")
+        .map(|(_, _, el)| el.clone())
+        .expect("Start button element");
+    // SAFETY: Queries native HWND of Start button and clicks it via `BM_CLICK`.
+    if let Ok(start_hwnd) = unsafe { start_btn.CurrentNativeWindowHandle() } {
+        if !start_hwnd.0.is_null() {
+            // SAFETY: Sends standard button click to open Start Menu.
+            let _ = unsafe {
+                PostMessageW(
+                    HWND(start_hwnd.0 as *mut _),
+                    windows::Win32::UI::WindowsAndMessaging::BM_CLICK,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+            let start_menu_hwnd =
+                find_window_for_pid(child.id(), "OxiPlorerStartMenu", Duration::from_secs(5));
+            // SAFETY: Wraps live Start Menu popup in UIA element and verifies Search box exists.
+            let sm_root = unsafe { uia.ElementFromHandle(start_menu_hwnd) }
+                .expect("ElementFromHandle StartMenu");
+            let sm_children = direct_children_info(&uia, &sm_root);
+            assert!(
+                sm_children
+                    .iter()
+                    .any(|(ct, _, _)| *ct == UIA_EditControlTypeId),
+                "Start menu missing accessible Search box; found: {:?}",
+                sm_children
+                    .iter()
+                    .map(|(ct, n, _)| (ct.0, n.as_str()))
+                    .collect::<Vec<_>>()
+            );
+            // SAFETY: Closes Start Menu popup cleanly.
+            let _ = unsafe { PostMessageW(start_menu_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+    }
 
     child.close_and_wait_exit_zero(tb_hwnd, Duration::from_secs(5));
 }

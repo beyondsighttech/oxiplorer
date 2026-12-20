@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use crate::remote::RemoteUrl;
 use crate::sort::SortSpec;
 
 /// Logical navigation target displayed by an explorer tab.
@@ -9,6 +10,8 @@ use crate::sort::SortSpec;
 pub enum Location {
     /// Filesystem directory or UNC share path.
     Path(PathBuf),
+    /// Remote FTP, FTPS, SFTP, or WebDAV/WebDAVS directory.
+    Remote(RemoteUrl),
     /// Virtual "This PC" view listing mounted drives.
     ThisPc,
     /// Virtual "Quick Access" view listing pinned folders.
@@ -36,6 +39,7 @@ impl Location {
                 .map(|n| n.to_string_lossy().into_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| p.to_string_lossy().into_owned()),
+            Self::Remote(r) => r.display_title(),
             Self::ThisPc => "This PC".to_string(),
             Self::QuickAccess => "Quick Access".to_string(),
             Self::RecycleBin => "Recycle Bin".to_string(),
@@ -49,6 +53,7 @@ impl Location {
     pub fn address_text(&self) -> String {
         match self {
             Self::Path(p) => p.to_string_lossy().into_owned(),
+            Self::Remote(r) => r.display_url(),
             Self::ThisPc => "This PC".to_string(),
             Self::QuickAccess => "Quick Access".to_string(),
             Self::RecycleBin => "Recycle Bin".to_string(),
@@ -69,6 +74,7 @@ impl Location {
                 }
                 Some(Self::ThisPc)
             }
+            Self::Remote(r) => r.parent().map(Self::Remote).or(Some(Self::Network)),
             Self::Search { root, .. } => Some(Self::Path(root.clone())),
             Self::QuickAccess | Self::RecycleBin | Self::Network => Some(Self::ThisPc),
             Self::ThisPc => None,

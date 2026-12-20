@@ -35,6 +35,12 @@ pub enum CliCommand {
     SetDefaultExplorer,
     /// Remove per-user default folder handler overrides.
     UnsetDefaultExplorer,
+    /// Print CLI usage help and exit.
+    Help,
+    /// Print version string and exit.
+    Version,
+    /// Check GitHub Releases for a newer version of OxiPlorer and exit.
+    CheckUpdate,
 }
 
 /// Returns `true` if `arg` refers to a Windows virtual shell CLSID (`::{...}` or `shell:::{...}`).
@@ -68,6 +74,9 @@ pub fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> CliCommand {
         let lower = raw.to_ascii_lowercase();
 
         match lower.as_str() {
+            "--help" | "-h" | "/?" | "/h" | "help" => return CliCommand::Help,
+            "--version" | "-v" | "-V" => return CliCommand::Version,
+            "--check-update" | "check-update" => return CliCommand::CheckUpdate,
             "--shell" => {
                 shell_mode = true;
                 i += 1;

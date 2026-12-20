@@ -16,6 +16,7 @@ pub mod treeview;
 pub mod uia;
 pub mod uwp;
 pub mod wallpaper;
+pub mod win_auth;
 pub mod window;
 
 use thiserror::Error;

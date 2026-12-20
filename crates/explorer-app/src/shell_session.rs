@@ -18,10 +18,11 @@ use explorer_win32::uwp::{
 use explorer_win32::window::ComStaGuard;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT, MOD_WIN,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, PostMessageW, TranslateMessage, MSG, WM_APP, WM_HOTKEY,
+    DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW, TranslateMessage, MSG, WM_APP,
+    WM_HOTKEY,
 };
 
 use crate::desktop_window::DesktopWindow;
@@ -32,7 +33,7 @@ use crate::explorer_window::{
 use crate::quick_link::show_quick_link_menu;
 use crate::run_dialog::{handle_run_dialog_key, RunDialog};
 use crate::start_menu::{handle_start_menu_key, StartMenuWindow};
-use crate::taskbar_window::{TaskbarCallbacks, TaskbarWindow};
+use crate::taskbar_window::{handle_taskbar_key, TaskbarCallbacks, TaskbarWindow};
 
 const HK_WIN_E: i32 = 1;
 const HK_WIN_R: i32 = 2;
@@ -41,6 +42,15 @@ const HK_WIN_M: i32 = 4;
 const HK_WIN_T: i32 = 5;
 const HK_WIN_B: i32 = 6;
 const HK_WIN_X: i32 = 7;
+
+// Non-conflicting preview hotkeys (Alt+Shift+*) so `--shell --preview` can be driven
+// without colliding with stock Windows Explorer's `Win+*` hotkeys.
+const HK_PREV_START: i32 = 101;
+const HK_PREV_TASKBAR: i32 = 102;
+const HK_PREV_RUN: i32 = 103;
+const HK_PREV_QUICK_LINK: i32 = 104;
+const HK_PREV_EXPLORER: i32 = 105;
+const HK_PREV_QUIT: i32 = 106;
 
 const WM_APP_SHELL_IPC: u32 = WM_APP + 150;
 const WM_APP_INDEX_READY: u32 = WM_APP + 151;
@@ -85,7 +95,9 @@ impl ShellSession {
             })
         };
 
-        let _desktop_hwnd = DesktopWindow::create(preview, &theme, Rc::clone(&config))?;
+        let desktop_hwnd = DesktopWindow::create(preview, &theme, Rc::clone(&config))?;
+        let desktop_vis_cb: Rc<dyn Fn(bool)> =
+            Rc::new(move |visible| DesktopWindow::set_visible(desktop_hwnd, visible));
 
         let run_cb: Rc<dyn Fn(HWND)> = {
             let cfg = Rc::clone(&config);
@@ -129,8 +141,20 @@ impl ShellSession {
                 on_show_desktop: Rc::new(DesktopWindow::toggle_show_desktop),
                 on_quick_link: Rc::clone(&quick_link_cb),
                 on_open_explorer: Rc::clone(&open_explorer_fn),
+                on_desktop_visibility: Rc::clone(&desktop_vis_cb),
             },
         )?;
+
+        // Live-propagate Settings changes made inside any Explorer window to Taskbar & Desktop.
+        {
+            let cfg_ref = Rc::clone(&config);
+            let desk_cb = Rc::clone(&desktop_vis_cb);
+            crate::explorer_window::set_on_settings_changed(Some(Rc::new(move || {
+                let show_desk = cfg_ref.borrow().show_desktop;
+                TaskbarWindow::reload_settings(taskbar_hwnd);
+                desk_cb(show_desk);
+            })));
+        }
 
         // Index Win32 + UWP Start Menu apps on a background thread so shell startup is instant.
         let (idx_tx, idx_rx) = unbounded::<Vec<AppEntry>>();
@@ -175,11 +199,13 @@ impl ShellSession {
         )
         .ok();
 
-        if !preview {
+        if preview {
+            register_preview_hotkeys(taskbar_hwnd);
+        } else {
             register_shell_hotkeys(taskbar_hwnd);
             signal_shell_ready_events();
             let _ = thread::Builder::new()
-                .name("rexplorer-logon".to_string())
+                .name("oxiplorer-logon".to_string())
                 .spawn(move || {
                     let _ = run_logon_startup_once();
                 });
@@ -222,18 +248,24 @@ impl ShellSession {
             }
             if msg.message == WM_HOTKEY {
                 match msg.wParam.0 as i32 {
-                    HK_WIN_E => open_explorer_fn(Location::ThisPc),
-                    HK_WIN_R => run_cb(taskbar_hwnd),
+                    HK_WIN_E | HK_PREV_EXPLORER => open_explorer_fn(Location::ThisPc),
+                    HK_WIN_R | HK_PREV_RUN => run_cb(taskbar_hwnd),
                     HK_WIN_D | HK_WIN_M => DesktopWindow::toggle_show_desktop(),
-                    HK_WIN_T => TaskbarWindow::focus_taskbar_strip(taskbar_hwnd),
+                    HK_WIN_T | HK_PREV_TASKBAR => TaskbarWindow::focus_taskbar_strip(taskbar_hwnd),
                     HK_WIN_B => TaskbarWindow::focus_system_tray(taskbar_hwnd),
-                    HK_WIN_X => quick_link_cb(taskbar_hwnd),
+                    HK_WIN_X | HK_PREV_QUICK_LINK => quick_link_cb(taskbar_hwnd),
+                    HK_PREV_START => start_cb(taskbar_hwnd),
+                    HK_PREV_QUIT => {
+                        // SAFETY: Cleanly exits `--shell --preview` on Alt+Shift+Q.
+                        let _ = unsafe { DestroyWindow(taskbar_hwnd) };
+                    }
                     _ => {}
                 }
                 continue;
             }
             if handle_start_menu_key(&msg)
                 || handle_run_dialog_key(&msg)
+                || handle_taskbar_key(taskbar_hwnd, &msg)
                 || handle_explorer_message_shortcut(&msg)
             {
                 continue;
@@ -245,10 +277,51 @@ impl ShellSession {
             }
         }
 
-        if !preview {
+        if preview {
+            unregister_preview_hotkeys(taskbar_hwnd);
+        } else {
             unregister_shell_hotkeys(taskbar_hwnd);
         }
         Ok(())
+    }
+}
+
+fn register_preview_hotkeys(hwnd: HWND) {
+    let alt_shift = HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0);
+    let ctrl_alt = HOT_KEY_MODIFIERS(
+        windows::Win32::UI::Input::KeyboardAndMouse::MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0,
+    );
+    // Try Alt+Shift+S first; if the OS already owns it, fall back to Ctrl+Alt+S.
+    // SAFETY: Registers non-conflicting Start Menu preview hotkey on owned taskbar HWND.
+    if unsafe { RegisterHotKey(hwnd, HK_PREV_START, alt_shift, u32::from(b'S')) }.is_err() {
+        let _ = unsafe { RegisterHotKey(hwnd, HK_PREV_START, ctrl_alt, u32::from(b'S')) };
+    }
+    let keys = [
+        (HK_PREV_TASKBAR, u32::from(b'T')),
+        (HK_PREV_RUN, u32::from(b'R')),
+        (HK_PREV_QUICK_LINK, u32::from(b'X')),
+        (HK_PREV_EXPLORER, u32::from(b'E')),
+        (HK_PREV_QUIT, u32::from(b'Q')),
+    ];
+    for (id, vk) in keys {
+        // SAFETY: Registers non-conflicting Alt+Shift+* preview hotkeys on owned taskbar HWND.
+        if unsafe { RegisterHotKey(hwnd, id, alt_shift, vk) }.is_err() {
+            let _ = unsafe { RegisterHotKey(hwnd, id, ctrl_alt, vk) };
+        }
+    }
+}
+
+fn unregister_preview_hotkeys(hwnd: HWND) {
+    for id in [
+        HK_PREV_START,
+        HK_PREV_TASKBAR,
+        HK_PREV_RUN,
+        HK_PREV_QUICK_LINK,
+        HK_PREV_EXPLORER,
+        HK_PREV_QUIT,
+    ] {
+        // SAFETY: Unregisters preview hotkey IDs registered above.
+        let _ = unsafe { UnregisterHotKey(hwnd, id) };
     }
 }
 

@@ -18,7 +18,7 @@ use explorer_win32::shell_hooks::{
     set_work_area, TaskbarWindowInfo,
 };
 use explorer_win32::shell_ops::shell_execute;
-use explorer_win32::theme::{apply_control_theme, detect_theme, ThemeState};
+use explorer_win32::theme::{apply_control_theme, apply_window_theme, detect_theme, ThemeState};
 use explorer_win32::uia::{set_accessible_name, UiaAnnouncer};
 use explorer_win32::uwp::activate_uwp_app;
 use explorer_win32::window::{
@@ -33,21 +33,27 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, GetKeyState, SetFocus, VK_APPS, VK_END, VK_F10, VK_HOME, VK_LEFT, VK_RETURN,
+    VK_RIGHT, VK_SHIFT, VK_TAB,
+};
 use windows::Win32::UI::Shell::{
     ABM_GETSTATE, ABM_GETTASKBARPOS, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer, MoveWindow,
-    PostMessageW, PostQuitMessage, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowTextW,
-    ShowWindow, TrackPopupMenuEx, GWLP_USERDATA, HMENU, HSHELL_REDRAW, HSHELL_TASKMAN,
-    HSHELL_WINDOWACTIVATED, HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
-    WM_CONTEXTMENU, WM_COPYDATA, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_INPUTLANGCHANGE, WM_LBUTTONUP,
-    WM_NCDESTROY, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETFONT, WM_SETTINGCHANGE, WM_TIMER,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+    GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsChild, IsWindow,
+    IsWindowVisible, KillTimer, MoveWindow, PostMessageW, PostQuitMessage, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenuEx,
+    BM_CLICK, BS_FLAT, GWLP_USERDATA, HMENU, HSHELL_REDRAW, HSHELL_TASKMAN, HSHELL_WINDOWACTIVATED,
+    HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_DISPLAYCHANGE, WM_ERASEBKGND,
+    WM_INPUTLANGCHANGE, WM_KEYDOWN, WM_LBUTTONUP, WM_NCDESTROY, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE, WM_TIMER, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_APPWINDOW, WS_EX_CONTROLPARENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
+    WS_VISIBLE,
 };
 
 const ID_TB_START: usize = 6001;
@@ -77,6 +83,8 @@ pub struct TaskbarCallbacks {
     pub on_quick_link: Rc<dyn Fn(HWND)>,
     /// Invoked when launching File Explorer from taskbar settings menu.
     pub on_open_explorer: Rc<dyn Fn(Location)>,
+    /// Invoked when "Hide Desktop" is toggled in OxiPlorer Settings.
+    pub on_desktop_visibility: Rc<dyn Fn(bool)>,
 }
 
 /// Primary-monitor Taskbar host (`Shell_TrayWnd` / `RexplorerPreview_TrayWnd`).
@@ -137,11 +145,20 @@ impl TaskbarWindow {
         let width = (pm.right - pm.left).max(640);
 
         let cls = to_wide(class_name);
-        let title = to_wide("Taskbar");
+        let title = to_wide(if preview {
+            "OxiPlorer Shell Preview Taskbar"
+        } else {
+            "Taskbar"
+        });
+        let ex_style = if preview {
+            WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_APPWINDOW.0 | WS_EX_CONTROLPARENT.0)
+        } else {
+            WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_CONTROLPARENT.0)
+        };
         // SAFETY: Valid registered class name and primary monitor screen coordinates.
         let hwnd = unsafe {
             CreateWindowExW(
-                WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0),
+                ex_style,
                 PCWSTR(cls.as_ptr()),
                 PCWSTR(title.as_ptr()),
                 WINDOW_STYLE(WS_POPUP.0 | WS_VISIBLE.0 | WS_CLIPCHILDREN.0),
@@ -167,6 +184,7 @@ impl TaskbarWindow {
         let _ = unsafe { MoveWindow(hwnd, pm.left, final_top, width, scaled_h, true) };
 
         let _ = set_accessible_name(hwnd, "Taskbar");
+        apply_window_theme(hwnd, theme, false);
         let font = create_ui_font(dpi, 9, false);
 
         let start_btn = create_tb_button(hwnd, ID_TB_START, "Start", "Start", theme, font)?;
@@ -249,23 +267,44 @@ impl TaskbarWindow {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
             let _ = SetTimer(hwnd, TIMER_CLOCK_AND_SENSORS, 1_000, None);
             let _ = SetTimer(hwnd, TIMER_WINDOW_SYNC, 2_000, None);
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if preview {
+                let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetFocus(start_btn);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        if preview {
+            UiaAnnouncer::announce(
+                hwnd,
+                "OxiPlorer Shell Preview ready. Press Enter for Start menu, Tab or arrows to move, Alt+Shift+S for Start, Alt+Shift+Q to exit.",
+            );
         }
 
         Ok(hwnd)
     }
 
-    /// Moves keyboard focus to the Start/Taskbar strip (`Win+T`).
+    /// Re-applies updated `AppConfig` taskbar density and element visibility live.
+    pub fn reload_settings(taskbar_hwnd: HWND) {
+        if let Some(state_rc) = clone_taskbar_state(taskbar_hwnd) {
+            if let Ok(mut tb) = state_rc.try_borrow_mut() {
+                tb.rebuild_pinned_buttons();
+                tb.apply_taskbar_style_live();
+            }
+        }
+    }
+
+    /// Moves keyboard focus to the Start/Taskbar strip (`Win+T` / `Alt+Shift+T`).
     pub fn focus_taskbar_strip(taskbar_hwnd: HWND) {
         if let Some(state_rc) = clone_taskbar_state(taskbar_hwnd) {
             if let Ok(tb) = state_rc.try_borrow() {
-                let target = tb
-                    .window_buttons
-                    .first()
-                    .map(|(b, _)| *b)
-                    .unwrap_or(tb.start_btn);
-                // SAFETY: Moves keyboard focus to first taskbar button.
-                let _ = unsafe { SetFocus(target) };
+                let target = tb.start_btn;
+                // SAFETY: Brings taskbar to foreground and focuses Start button.
+                unsafe {
+                    let _ = SetForegroundWindow(taskbar_hwnd);
+                    let _ = SetFocus(target);
+                }
             }
         }
     }
@@ -279,8 +318,11 @@ impl TaskbarWindow {
                     .first()
                     .map(|(b, _)| *b)
                     .unwrap_or(tb.vol_btn);
-                // SAFETY: Moves keyboard focus to first tray indicator button.
-                let _ = unsafe { SetFocus(target) };
+                // SAFETY: Brings taskbar to foreground and focuses first tray indicator button.
+                unsafe {
+                    let _ = SetForegroundWindow(taskbar_hwnd);
+                    let _ = SetFocus(target);
+                }
             }
         }
     }
@@ -338,8 +380,12 @@ impl TaskbarWindow {
     }
 
     fn refresh_windows(&mut self) {
-        let live: Vec<TaskbarWindowInfo> =
-            enumerate_taskbar_windows().into_iter().take(24).collect();
+        let self_hwnd = self.hwnd;
+        let live: Vec<TaskbarWindowInfo> = enumerate_taskbar_windows()
+            .into_iter()
+            .filter(|info| info.hwnd != self_hwnd)
+            .take(24)
+            .collect();
         // Skip rebuilding if the set and order of windows + titles + minimized flags are unchanged,
         // preserving keyboard and screen-reader focus across periodic timer ticks.
         if self.window_buttons.len() == live.len()
@@ -508,20 +554,22 @@ impl TaskbarWindow {
             return;
         }
         let uncluttered = self.is_uncluttered();
+        let elems = self.config.borrow().taskbar_elements;
         let w = (rc.right - rc.left).max(400);
         let h = (rc.bottom - rc.top).max(32);
         let pad = scale_dpi(4, self.dpi);
         let btn_h = (h - pad * 2).max(24);
         let mut lx = pad;
 
-        // Left: Start, optional Run (hidden in Uncluttered mode), Pinned apps
+        // Left: Start, optional Run, optional Pinned apps
         let start_w = scale_dpi(60, self.dpi);
         let run_w = scale_dpi(48, self.dpi);
+        let show_run = !uncluttered && elems.show_run_button;
         // SAFETY: Positions owned taskbar child buttons.
         unsafe {
             let _ = MoveWindow(self.start_btn, lx, pad, start_w, btn_h, true);
             lx += start_w + pad;
-            if uncluttered {
+            if !show_run {
                 let _ = ShowWindow(self.run_btn, SW_HIDE);
             } else {
                 let _ = ShowWindow(self.run_btn, SW_SHOW);
@@ -531,37 +579,53 @@ impl TaskbarWindow {
         }
         let pin_w = scale_dpi(if uncluttered { 80 } else { 90 }, self.dpi);
         for &btn in &self.pin_buttons {
-            // SAFETY: Positions owned pinned button.
+            // SAFETY: Shows/hides and positions owned pinned button.
             unsafe {
-                let _ = MoveWindow(btn, lx, pad, pin_w, btn_h, true);
+                if elems.show_pinned_apps {
+                    let _ = ShowWindow(btn, SW_SHOW);
+                    let _ = MoveWindow(btn, lx, pad, pin_w, btn_h, true);
+                    lx += pin_w + pad;
+                } else {
+                    let _ = ShowWindow(btn, SW_HIDE);
+                }
             }
-            lx += pin_w + pad;
         }
 
-        // Right: Show Desktop, Clock, optional KB, optional Bat, Net, Vol, TrayNotifyWnd
+        // Right: Show Desktop, Clock, KB, Bat, Net, Vol, TrayNotifyWnd
         let mut rx = w - pad;
-        let show_bat = !uncluttered || self.has_battery;
-        let show_kb = !uncluttered;
-        // SAFETY: Toggles visibility of optional indicators in Uncluttered mode.
+        let show_desk = elems.show_desktop_button;
+        let show_clock = elems.show_clock;
+        let show_bat = elems.show_battery && (!uncluttered || self.has_battery);
+        let show_kb = elems.show_keyboard && !uncluttered;
+        let show_net = elems.show_network;
+        let show_vol = elems.show_volume;
+        // SAFETY: Toggles visibility of configurable indicators.
         unsafe {
+            let _ = ShowWindow(
+                self.show_desk_btn,
+                if show_desk { SW_SHOW } else { SW_HIDE },
+            );
+            let _ = ShowWindow(self.clock_btn, if show_clock { SW_SHOW } else { SW_HIDE });
             let _ = ShowWindow(self.bat_btn, if show_bat { SW_SHOW } else { SW_HIDE });
             let _ = ShowWindow(self.kb_btn, if show_kb { SW_SHOW } else { SW_HIDE });
+            let _ = ShowWindow(self.net_btn, if show_net { SW_SHOW } else { SW_HIDE });
+            let _ = ShowWindow(self.vol_btn, if show_vol { SW_SHOW } else { SW_HIDE });
         }
 
         let right_specs = [
-            (self.show_desk_btn, scale_dpi(18, self.dpi), true),
-            (self.clock_btn, scale_dpi(60, self.dpi), true),
+            (self.show_desk_btn, scale_dpi(18, self.dpi), show_desk),
+            (self.clock_btn, scale_dpi(60, self.dpi), show_clock),
             (self.kb_btn, scale_dpi(38, self.dpi), show_kb),
             (
                 self.bat_btn,
                 scale_dpi(if uncluttered { 52 } else { 68 }, self.dpi),
                 show_bat,
             ),
-            (self.net_btn, scale_dpi(54, self.dpi), true),
+            (self.net_btn, scale_dpi(54, self.dpi), show_net),
             (
                 self.vol_btn,
                 scale_dpi(if uncluttered { 50 } else { 66 }, self.dpi),
-                true,
+                show_vol,
             ),
         ];
         for (btn, bw, visible) in right_specs {
@@ -576,42 +640,58 @@ impl TaskbarWindow {
             rx -= pad;
         }
 
-        let tray_item_w = scale_dpi(52, self.dpi);
-        let tray_w = (self.tray_buttons.len() as i32) * (tray_item_w + 2);
-        let clamped_tray_w = tray_w
-            .max(scale_dpi(28, self.dpi))
-            .min(scale_dpi(260, self.dpi));
-        rx -= clamped_tray_w;
-        // SAFETY: Positions `TrayNotifyWnd` container and its tray icon child buttons.
-        unsafe {
-            let _ = MoveWindow(self.tray_notify_hwnd, rx, 0, clamped_tray_w, h, true);
-        }
-        for (i, &(btn, _)) in self.tray_buttons.iter().enumerate() {
-            let tx = (i as i32) * (tray_item_w + 2);
-            // SAFETY: Positions tray icon child button inside `TrayNotifyWnd`.
+        if elems.show_system_tray {
+            let tray_item_w = scale_dpi(52, self.dpi);
+            let tray_w = (self.tray_buttons.len() as i32) * (tray_item_w + 2);
+            let clamped_tray_w = tray_w
+                .max(scale_dpi(28, self.dpi))
+                .min(scale_dpi(260, self.dpi));
+            rx -= clamped_tray_w;
+            // SAFETY: Positions `TrayNotifyWnd` container and its tray icon child buttons.
             unsafe {
-                let _ = MoveWindow(btn, tx, pad, tray_item_w, btn_h, true);
+                let _ = ShowWindow(self.tray_notify_hwnd, SW_SHOW);
+                let _ = MoveWindow(self.tray_notify_hwnd, rx, 0, clamped_tray_w, h, true);
+            }
+            for (i, &(btn, _)) in self.tray_buttons.iter().enumerate() {
+                let tx = (i as i32) * (tray_item_w + 2);
+                // SAFETY: Positions tray icon child button inside `TrayNotifyWnd`.
+                unsafe {
+                    let _ = MoveWindow(btn, tx, pad, tray_item_w, btn_h, true);
+                }
+            }
+            rx -= pad;
+        } else {
+            // SAFETY: Hides system tray container when disabled in Settings.
+            unsafe {
+                let _ = ShowWindow(self.tray_notify_hwnd, SW_HIDE);
             }
         }
-        rx -= pad;
 
         // Center: Running window buttons sharing remaining space evenly.
         let avail = (rx - lx).max(0);
-        if !self.window_buttons.is_empty() && avail > 40 {
+        if elems.show_running_windows && !self.window_buttons.is_empty() && avail > 40 {
             let count = self.window_buttons.len() as i32;
             let each_w = ((avail - pad * count) / count)
                 .clamp(scale_dpi(64, self.dpi), scale_dpi(180, self.dpi));
             let mut wx = lx;
             for &(btn, _) in &self.window_buttons {
                 if wx + 32 > rx {
-                    break;
+                    // SAFETY: Hides overflowing window button.
+                    let _ = unsafe { ShowWindow(btn, SW_HIDE) };
+                    continue;
                 }
                 let bw = each_w.min(rx - wx);
-                // SAFETY: Positions running window button.
+                // SAFETY: Shows and positions running window button.
                 unsafe {
+                    let _ = ShowWindow(btn, SW_SHOW);
                     let _ = MoveWindow(btn, wx, pad, bw, btn_h, true);
                 }
                 wx += bw + pad;
+            }
+        } else {
+            for &(btn, _) in &self.window_buttons {
+                // SAFETY: Hides running window buttons when disabled in Settings.
+                let _ = unsafe { ShowWindow(btn, SW_HIDE) };
             }
         }
     }
@@ -873,7 +953,7 @@ fn create_tb_button(
             WINDOW_EX_STYLE(0),
             PCWSTR(cls.as_ptr()),
             PCWSTR(w.as_ptr()),
-            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | (BS_FLAT as u32)),
             0,
             0,
             40,
@@ -952,9 +1032,18 @@ fn show_taskbar_settings_menu_modal(state_rc: &Rc<RefCell<TaskbarWindow>>) {
             Rc::clone(&tb.config),
             Rc::clone(&tb.callbacks.on_open_explorer),
             Rc::clone(&tb.callbacks.on_open_run),
+            Rc::clone(&tb.callbacks.on_desktop_visibility),
         )
     });
-    let Some((hwnd, start_style, tb_style, config, on_open_explorer, on_open_run)) = snapshot
+    let Some((
+        hwnd,
+        start_style,
+        tb_style,
+        config,
+        on_open_explorer,
+        on_open_run,
+        on_desktop_visibility,
+    )) = snapshot
     else {
         return;
     };
@@ -989,7 +1078,11 @@ fn show_taskbar_settings_menu_modal(state_rc: &Rc<RefCell<TaskbarWindow>>) {
     unsafe {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         for (id, label) in [
-            (10usize, "Task &Manager"),
+            (
+                9usize,
+                "OxiPlorer &Settings (Customize Taskbar / Desktop)...",
+            ),
+            (10, "Task &Manager"),
             (11, "File &Explorer"),
             (12, "&Run..."),
         ] {
@@ -1054,6 +1147,22 @@ fn show_taskbar_settings_menu_modal(state_rc: &Rc<RefCell<TaskbarWindow>>) {
                 },
             );
         }
+        9 => {
+            let current = config.borrow().clone();
+            if let Some(updated) = crate::settings_dialog::show_settings_dialog(hwnd, &current) {
+                let show_desk = updated.show_desktop;
+                {
+                    let mut cfg = config.borrow_mut();
+                    *cfg = updated;
+                    let _ = cfg.save(&AppConfig::default_config_path());
+                }
+                if let Ok(mut tb) = state_rc.try_borrow_mut() {
+                    tb.apply_taskbar_style_live();
+                }
+                on_desktop_visibility(show_desk);
+                UiaAnnouncer::announce(hwnd, "OxiPlorer settings saved");
+            }
+        }
         10 => {
             let _ = shell_execute(hwnd, Path::new("taskmgr.exe"), None, None);
         }
@@ -1061,6 +1170,159 @@ fn show_taskbar_settings_menu_modal(state_rc: &Rc<RefCell<TaskbarWindow>>) {
         12 => on_open_run(hwnd),
         _ => {}
     }
+}
+
+impl TaskbarWindow {
+    /// Returns the logical Taskbar focus zones matching standard Windows Taskbar behavior:
+    /// `Tab` / `Shift+Tab` moves between zones; `Left` / `Right` / `Home` / `End` moves within a zone.
+    fn focus_zones(&self) -> Vec<(&'static str, Vec<HWND>)> {
+        let mut zones: Vec<(&'static str, Vec<HWND>)> = Vec::new();
+        let mut start_zone = vec![self.start_btn];
+        if !self.is_uncluttered() {
+            start_zone.push(self.run_btn);
+        }
+        zones.push(("Start", start_zone));
+
+        let mut running_zone: Vec<HWND> = Vec::new();
+        running_zone.extend(self.pin_buttons.iter().copied());
+        running_zone.extend(self.window_buttons.iter().map(|(h, _)| *h));
+        if !running_zone.is_empty() {
+            zones.push(("Running applications", running_zone));
+        }
+
+        let mut tray_zone: Vec<HWND> = Vec::new();
+        tray_zone.extend(self.tray_buttons.iter().map(|(h, _)| *h));
+        for btn in [
+            self.vol_btn,
+            self.net_btn,
+            self.bat_btn,
+            self.kb_btn,
+            self.clock_btn,
+        ] {
+            // SAFETY: Read-only visibility query on owned taskbar buttons.
+            if unsafe { IsWindowVisible(btn) }.as_bool() {
+                tray_zone.push(btn);
+            }
+        }
+        if !tray_zone.is_empty() {
+            zones.push(("System tray", tray_zone));
+        }
+
+        zones.push(("Show desktop", vec![self.show_desk_btn]));
+        zones
+    }
+}
+
+/// Intercepts Windows-standard grouped Taskbar keyboard navigation:
+/// - `Tab` / `Shift+Tab` switches between logical Taskbar zones (Start, Running applications, System tray, Show desktop)
+/// - `Left` / `Right` / `Home` / `End` moves across items inside the active zone
+/// - `Enter` activates the focused item, `Apps` / `Shift+F10` opens its context menu.
+pub fn handle_taskbar_key(taskbar_hwnd: HWND, msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN {
+        return false;
+    }
+    // SAFETY: Checks whether the focused control belongs to the taskbar.
+    let belongs = msg.hwnd == taskbar_hwnd || unsafe { IsChild(taskbar_hwnd, msg.hwnd) }.as_bool();
+    if !belongs {
+        return false;
+    }
+    let vk = msg.wParam.0 as u16;
+    // SAFETY: Read-only shift state and focus query.
+    let shift = unsafe { (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 };
+    let focused = unsafe { GetFocus() };
+
+    if vk == VK_APPS.0 || (shift && vk == VK_F10.0) {
+        // SAFETY: Dispatches standard `WM_CONTEXTMENU` for the focused taskbar control.
+        let _ = unsafe {
+            PostMessageW(
+                taskbar_hwnd,
+                WM_CONTEXTMENU,
+                WPARAM(focused.0 as usize),
+                LPARAM(-1),
+            )
+        };
+        return true;
+    }
+    if vk == VK_RETURN.0 && focused != taskbar_hwnd {
+        // SAFETY: Activates focused native taskbar BUTTON with Enter (in addition to Space).
+        let _ = unsafe { SendMessageW(focused, BM_CLICK, WPARAM(0), LPARAM(0)) };
+        return true;
+    }
+
+    if matches!(
+        vk,
+        x if x == VK_TAB.0
+            || x == VK_LEFT.0
+            || x == VK_RIGHT.0
+            || x == VK_HOME.0
+            || x == VK_END.0
+    ) {
+        let Some(state_rc) = clone_taskbar_state(taskbar_hwnd) else {
+            return false;
+        };
+        let target_and_announce = state_rc.try_borrow().ok().and_then(|tb| {
+            let zones = tb.focus_zones();
+            if zones.is_empty() {
+                return None;
+            }
+            let (cur_zone, cur_idx) = zones
+                .iter()
+                .enumerate()
+                .find_map(|(zi, (_, items))| {
+                    items.iter().position(|&h| h == focused).map(|ii| (zi, ii))
+                })
+                .unwrap_or((0, 0));
+
+            if vk == VK_TAB.0 {
+                let next_zone = if shift {
+                    if cur_zone == 0 {
+                        zones.len() - 1
+                    } else {
+                        cur_zone - 1
+                    }
+                } else {
+                    (cur_zone + 1) % zones.len()
+                };
+                let (zone_name, items) = &zones[next_zone];
+                let first = *items.first()?;
+                let ann = if items.len() > 1 {
+                    Some(format!("{zone_name}, {} items", items.len()))
+                } else {
+                    None
+                };
+                Some((first, ann))
+            } else {
+                let items = &zones[cur_zone].1;
+                if items.is_empty() {
+                    return None;
+                }
+                let next_idx = if vk == VK_HOME.0 {
+                    0
+                } else if vk == VK_END.0 {
+                    items.len() - 1
+                } else if vk == VK_LEFT.0 {
+                    if cur_idx == 0 {
+                        items.len() - 1
+                    } else {
+                        cur_idx - 1
+                    }
+                } else {
+                    (cur_idx + 1) % items.len()
+                };
+                Some((items[next_idx], None))
+            }
+        });
+
+        if let Some((target, ann)) = target_and_announce {
+            // SAFETY: Moves keyboard focus to target taskbar button.
+            let _ = unsafe { SetFocus(target) };
+            if let Some(msg_text) = ann {
+                UiaAnnouncer::announce(taskbar_hwnd, &msg_text);
+            }
+            return true;
+        }
+    }
+    false
 }
 
 unsafe extern "system" fn taskbar_wnd_proc(
@@ -1119,17 +1381,39 @@ unsafe extern "system" fn taskbar_wnd_proc(
             return LRESULT(0);
         }
         match msg {
+            WM_SETFOCUS => {
+                if let Ok(tb) = state_rc.try_borrow() {
+                    // SAFETY: Moves top-level taskbar focus directly to Start button for screen readers.
+                    let _ = unsafe { SetFocus(tb.start_btn) };
+                }
+                return LRESULT(0);
+            }
             WM_ERASEBKGND => {
                 if let Ok(tb) = state_rc.try_borrow() {
                     if tb.theme.use_custom_chrome() {
                         let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
                         let mut rc = RECT::default();
-                        // SAFETY: Paints taskbar background surface using temporary brush.
+                        let border_color = if tb.theme.dark_mode {
+                            0x003D_3D3D
+                        } else {
+                            0x00D4_D4D4
+                        };
+                        // SAFETY: Paints taskbar surface and crisp 1px top divider line.
                         unsafe {
                             let _ = GetClientRect(hwnd, &mut rc);
                             let brush = CreateSolidBrush(COLORREF(tb.theme.colors.chrome_bg.0));
                             let _ = FillRect(hdc, &rc, brush);
                             let _ = DeleteObject(brush);
+
+                            let top_line = RECT {
+                                left: rc.left,
+                                top: rc.top,
+                                right: rc.right,
+                                bottom: rc.top + 1,
+                            };
+                            let line_brush = CreateSolidBrush(COLORREF(border_color));
+                            let _ = FillRect(hdc, &top_line, line_brush);
+                            let _ = DeleteObject(line_brush);
                         }
                         return LRESULT(1);
                     }

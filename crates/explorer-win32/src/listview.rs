@@ -8,7 +8,8 @@ use explorer_core::{
     SelectionSet, ViewMode,
 };
 use windows::core::{implement, Error, IUnknown, BSTR, PCWSTR, PWSTR, VARIANT};
-use windows::Win32::Foundation::{E_INVALIDARG, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{E_INVALIDARG, FILETIME, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
 use windows::Win32::UI::Accessibility::{
     IGridItemProvider, IGridItemProvider_Impl, IGridProvider, IGridProvider_Impl,
     IRawElementProviderSimple, IRawElementProviderSimple_Impl, ProviderOptions,
@@ -290,6 +291,7 @@ impl VirtualListView {
         if edit_hwnd.0.is_null() {
             return;
         }
+        let _ = set_accessible_name(edit_hwnd, "Rename item");
         let mut buf = [0u16; 512];
         // SAFETY: `edit_hwnd` is valid and `buf` is a live writable UTF-16 slice.
         let len = unsafe { GetWindowTextW(edit_hwnd, &mut buf) } as usize;
@@ -342,11 +344,25 @@ impl VirtualListView {
     }
 
     /// Fulfills `LVN_GETDISPINFOW` lazily for a single visible row without heap allocations.
+    ///
+    /// Converts UTC `FILETIME` timestamps to local time via `FileTimeToLocalFileTime` and hides
+    /// known file extensions when `show_extensions` is `false`.
     pub fn handle_get_disp_info(
         lvdi: &mut NMLVDISPINFOW,
         view: &DirectoryView,
         icons: &mut IconCache,
         dir: &Path,
+    ) {
+        Self::handle_get_disp_info_with_options(lvdi, view, icons, dir, true);
+    }
+
+    /// Variant of [`Self::handle_get_disp_info`] that honors the `show_extensions` setting.
+    pub fn handle_get_disp_info_with_options(
+        lvdi: &mut NMLVDISPINFOW,
+        view: &DirectoryView,
+        icons: &mut IconCache,
+        dir: &Path,
+        show_extensions: bool,
     ) {
         let row = match usize::try_from(lvdi.item.iItem) {
             Ok(r) => r,
@@ -358,10 +374,10 @@ impl VirtualListView {
 
         if lvdi.item.iSubItem == 0 && (lvdi.item.mask & LVIF_IMAGE) != Default::default() {
             let is_per_file = !entry.meta.is_dir()
-                && matches!(
-                    entry.ext.to_ascii_lowercase().as_str(),
-                    "exe" | "ico" | "lnk" | "cur"
-                );
+                && (entry.ext.eq_ignore_ascii_case("exe")
+                    || entry.ext.eq_ignore_ascii_case("ico")
+                    || entry.ext.eq_ignore_ascii_case("lnk")
+                    || entry.ext.eq_ignore_ascii_case("cur"));
             let full_path = is_per_file.then(|| dir.join(entry.name));
             lvdi.item.iImage = icons.icon_index(
                 entry.ext,
@@ -379,8 +395,24 @@ impl VirtualListView {
                 let mut scratch = cell.borrow_mut();
                 scratch.clear();
                 match lvdi.item.iSubItem {
-                    0 => scratch.extend(entry.name.encode_utf16()),
-                    1 => format_filetime_utf16(entry.meta.modified_ft, &mut scratch),
+                    0 => {
+                        let display_name =
+                            if !show_extensions && !entry.meta.is_dir() && !entry.ext.is_empty() {
+                                let trim_len = entry.name.len().saturating_sub(entry.ext.len() + 1);
+                                if trim_len > 0 {
+                                    &entry.name[..trim_len]
+                                } else {
+                                    entry.name
+                                }
+                            } else {
+                                entry.name
+                            };
+                        scratch.extend(display_name.encode_utf16());
+                    }
+                    1 => {
+                        let local_ft = utc_filetime_to_local(entry.meta.modified_ft);
+                        format_filetime_utf16(local_ft, &mut scratch);
+                    }
                     2 => format_type_utf16(entry.ext, entry.meta.is_dir(), &mut scratch),
                     3 => format_size_utf16(entry.meta.size, entry.meta.is_dir(), &mut scratch),
                     4 => format_attrs_utf16(entry.meta.attributes, &mut scratch),
@@ -609,4 +641,21 @@ unsafe extern "system" fn listview_uia_subclass_proc(
     }
     // SAFETY: Standard ComCtl32 subclass chain call.
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+fn utc_filetime_to_local(utc_ft: u64) -> u64 {
+    if utc_ft == 0 {
+        return 0;
+    }
+    let ft_in = FILETIME {
+        dwLowDateTime: utc_ft as u32,
+        dwHighDateTime: (utc_ft >> 32) as u32,
+    };
+    let mut ft_local = FILETIME::default();
+    // SAFETY: Stack-allocated `FILETIME` structs passed to Win32 `FileTimeToLocalFileTime`.
+    if unsafe { FileTimeToLocalFileTime(&ft_in, &mut ft_local) }.is_ok() {
+        u64::from(ft_local.dwLowDateTime) | (u64::from(ft_local.dwHighDateTime) << 32)
+    } else {
+        utc_ft
+    }
 }

@@ -18,13 +18,17 @@ use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, GetKeyState, SetFocus, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowTextW, IsChild,
-    SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, BM_GETCHECK, BS_AUTOCHECKBOX,
-    BS_DEFPUSHBUTTON, CBS_AUTOHSCROLL, CBS_DROPDOWN, CB_ADDSTRING, GWLP_USERDATA, HMENU, MSG,
-    SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_KEYDOWN, WM_NCDESTROY,
-    WM_SETFONT, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GetNextDlgTabItem,
+    GetWindowLongPtrW, GetWindowTextW, IsChild, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, BM_GETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON,
+    CBS_AUTOHSCROLL, CBS_DROPDOWN, CB_ADDSTRING, GWLP_USERDATA, HMENU, MSG, SW_SHOWNORMAL,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_KEYDOWN, WM_NCDESTROY, WM_SETFOCUS,
+    WM_SETFONT, WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE,
 };
 
 const RUN_DIALOG_CLASS: &str = "OxiPlorerRunDialog";
@@ -68,7 +72,7 @@ impl RunDialog {
         // SAFETY: Creates accessible Run popup dialog.
         let Ok(hwnd) = (unsafe {
             CreateWindowExW(
-                WINDOW_EX_STYLE(WS_EX_TOPMOST.0),
+                WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_CONTROLPARENT.0),
                 PCWSTR(cls.as_ptr()),
                 PCWSTR(title.as_ptr()),
                 style,
@@ -138,7 +142,21 @@ impl RunDialog {
             delete_font(font);
             return;
         };
-        let _ = set_accessible_name(combo, "Open");
+        let _ = set_accessible_name(combo, "Open command");
+        let edit_cls = to_wide("Edit");
+        // SAFETY: Queries internal child EDIT control of the dropdown ComboBox to set its UIA Name.
+        if let Ok(combo_edit) = unsafe {
+            FindWindowExW(
+                combo,
+                HWND::default(),
+                PCWSTR(edit_cls.as_ptr()),
+                PCWSTR::null(),
+            )
+        } {
+            if !combo_edit.0.is_null() {
+                let _ = set_accessible_name(combo_edit, "Open command");
+            }
+        }
         apply_control_theme(combo, &theme);
 
         for item in &config.borrow().run_mru {
@@ -208,8 +226,9 @@ impl RunDialog {
             }
         }
 
-        // SAFETY: Applies font and focuses ComboBox immediately.
+        // SAFETY: Brings Run dialog to foreground, applies font, and focuses ComboBox immediately.
         unsafe {
+            let _ = SetForegroundWindow(hwnd);
             let _ = SendMessageW(combo, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
             let _ = SendMessageW(admin_check, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
             let _ = SetFocus(combo);
@@ -320,6 +339,18 @@ pub fn handle_run_dialog_key(msg: &MSG) -> bool {
         return false;
     }
     let vk = msg.wParam.0 as u16;
+    if vk == VK_TAB.0 {
+        // SAFETY: Queries shift state and current focus for dialog-style Tab traversal.
+        let shift = unsafe { (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 };
+        let focused = unsafe { GetFocus() };
+        if let Ok(next) = unsafe { GetNextDlgTabItem(dlg_hwnd, focused, shift) } {
+            if !next.0.is_null() {
+                // SAFETY: Moves keyboard focus to next Run dialog control.
+                let _ = unsafe { SetFocus(next) };
+                return true;
+            }
+        }
+    }
     if vk == VK_ESCAPE.0 {
         // SAFETY: Closes Run dialog on Escape.
         let _ = unsafe { DestroyWindow(dlg_hwnd) };
@@ -376,6 +407,13 @@ unsafe extern "system" fn run_dialog_proc(
 
     if let Some(state_rc) = clone_run_state(hwnd) {
         match msg {
+            WM_SETFOCUS => {
+                if let Ok(dlg) = state_rc.try_borrow() {
+                    // SAFETY: Moves Run dialog focus into the command ComboBox.
+                    let _ = unsafe { SetFocus(dlg.combo) };
+                }
+                return LRESULT(0);
+            }
             WM_COMMAND => {
                 let id = wparam.0 & 0xFFFF;
                 match id {

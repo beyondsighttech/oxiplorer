@@ -8,7 +8,10 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+aes-gcm.workspace = true
+argon2.workspace = true
 crossbeam-channel.workspace = true
+getrandom.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true

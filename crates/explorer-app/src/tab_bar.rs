@@ -78,7 +78,7 @@ impl TabBar {
             )
         }?;
 
-        let close = to_wide("x");
+        let close = to_wide("\u{00D7}");
         // SAFETY: Standard Win32 child pushbutton creation.
         let close_btn = unsafe {
             CreateWindowExW(
