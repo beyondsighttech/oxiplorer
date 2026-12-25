@@ -3,10 +3,10 @@
 ;   cargo build --release
 ;   "C:\Program Files\Inno Setup 7\ISCC.exe" installer\oxiplorer.iss
 ; Override version from CI:
-;   ISCC.exe /DAppVersion=0.2.0 installer\oxiplorer.iss
+;   ISCC.exe /DAppVersion=0.2.1 installer\oxiplorer.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.2.1"
 #endif
 
 #define AppName "OxiPlorer"
@@ -48,9 +48,8 @@ UninstallDisplayIcon={app}\{#AppExeName}
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
+Name: "startmenu"; Description: "Launch OxiPlorer Start Menu at sign-in (keeps Windows Taskbar, Alt+Tab && Win+B native)"; GroupDescription: "Windows Integration:"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "defaultexplorer"; Description: "Register OxiPlorer as per-user default folder handler (HKCU, reversible)"; GroupDescription: "Windows Integration:"; Flags: unchecked
-Name: "shellreplace"; Description: "Replace Windows Taskbar && Classic Start Menu with OxiPlorer (HKCU, reversible; sign out/in to activate)"; GroupDescription: "Windows Integration:"; Flags: unchecked
 Name: "addtopath"; Description: "Add OxiPlorer to current user PATH"; GroupDescription: "Windows Integration:"; Flags: unchecked
 
 [Files]
@@ -60,7 +59,7 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"
-Name: "{autoprograms}\{#AppName} (Shell Preview)"; Filename: "{app}\{#AppExeName}"; Parameters: "--shell --preview"
+Name: "{autoprograms}\{#AppName} Start Menu"; Filename: "{app}\{#AppExeName}"; Parameters: "--start-menu"
 Name: "{autoprograms}\{#AppName} (Restore Windows Shell)"; Filename: "{app}\{#AppExeName}"; Parameters: "--restore-windows-shell"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
@@ -69,12 +68,19 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: deskto
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
 
 [Run]
-Filename: "{app}\{#AppExeName}"; Parameters: "--set-default-explorer"; Flags: runhidden nowait; Tasks: defaultexplorer
-Filename: "{app}\{#AppExeName}"; Parameters: "--shell-install"; Flags: runhidden waituntilterminated; Tasks: shellreplace
+; Always register OxiPlorer as per-user default File Explorer (HKCU, automatically rolled back on uninstall)
+Filename: "{app}\{#AppExeName}"; Parameters: "--set-default-explorer"; Flags: runhidden waituntilterminated
+; Clean up any legacy v0.1/v0.2 login shell override so stock Windows Taskbar, Alt+Tab, and Win+B stay native
+Filename: "{app}\{#AppExeName}"; Parameters: "--shell-uninstall"; Flags: runhidden waituntilterminated
+; Optionally register the Start Menu companion to run at sign-in (checked by default)
+Filename: "{app}\{#AppExeName}"; Parameters: "--install-start-menu"; Flags: runhidden waituntilterminated; Tasks: startmenu
+Filename: "{app}\{#AppExeName}"; Parameters: "--start-menu"; Flags: runhidden nowait; Tasks: startmenu
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-; Always safely roll back any per-user HKCU shell / default-explorer hooks on uninstall
+; Always stop companion and safely roll back all per-user HKCU integrations on uninstall
+Filename: "{app}\{#AppExeName}"; Parameters: "--stop-start-menu"; Flags: runhidden; RunOnceId: "OxiPlorerStopStartMenu"
+Filename: "{app}\{#AppExeName}"; Parameters: "--uninstall-start-menu"; Flags: runhidden; RunOnceId: "OxiPlorerUninstallStartMenu"
 Filename: "{app}\{#AppExeName}"; Parameters: "--unset-default-explorer"; Flags: runhidden; RunOnceId: "OxiPlorerUnsetDefault"
 Filename: "{app}\{#AppExeName}"; Parameters: "--shell-uninstall"; Flags: runhidden; RunOnceId: "OxiPlorerShellUninstall"
 

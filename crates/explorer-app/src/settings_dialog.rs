@@ -1,12 +1,10 @@
-//! Accessible Settings dialog (`Tools -> Settings...` and Taskbar -> `Settings...`)
-//! allowing full customization of Start Menu style, Taskbar density, individual Taskbar
-//! elements (Run, Pins, Running apps, Tray, Volume, Network, Battery, Keyboard, Clock,
-//! Show desktop), Hide Desktop completely, and File Explorer options.
+//! Accessible Settings dialog (`Tools -> OxiPlorer Settings...`) for Start Menu style,
+//! bare Windows key interception, File Explorer options, and opt-in update checks.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use explorer_core::{AppConfig, StartMenuStyle, TaskbarElements, TaskbarStyle};
+use explorer_core::{AppConfig, StartMenuStyle};
 use explorer_win32::theme::{apply_control_theme, apply_window_theme, detect_theme};
 use explorer_win32::uia::set_accessible_name;
 use explorer_win32::window::{
@@ -33,28 +31,10 @@ pub fn start_style_action(style: StartMenuStyle) -> &'static str {
     }
 }
 
-pub fn taskbar_style_action(style: TaskbarStyle) -> &'static str {
-    match style {
-        TaskbarStyle::Standard => "Turn on &uncluttered taskbar",
-        TaskbarStyle::Uncluttered => "Turn off &uncluttered taskbar",
-    }
-}
-
 const SETTINGS_DLG_CLASS: &str = "OxiPlorerSettingsDialog";
 
 const ID_SET_START_STYLE: usize = 7301;
-const ID_SET_TB_STYLE: usize = 7302;
-const ID_SET_HIDE_DESKTOP: usize = 7303;
-const ID_SET_TB_RUN: usize = 7310;
-const ID_SET_TB_PINS: usize = 7311;
-const ID_SET_TB_WINDOWS: usize = 7312;
-const ID_SET_TB_TRAY: usize = 7313;
-const ID_SET_TB_VOL: usize = 7314;
-const ID_SET_TB_NET: usize = 7315;
-const ID_SET_TB_BAT: usize = 7316;
-const ID_SET_TB_KB: usize = 7317;
-const ID_SET_TB_CLOCK: usize = 7318;
-const ID_SET_TB_SHOW_DESK: usize = 7319;
+const ID_SET_WIN_KEY: usize = 7302;
 const ID_SET_SHOW_HIDDEN: usize = 7320;
 const ID_SET_SHOW_EXT: usize = 7321;
 const ID_SET_CHECK_UPDATES: usize = 7322;
@@ -65,18 +45,7 @@ struct SettingsDlgState {
     hwnd: HWND,
     font: HFONT,
     start_combo: HWND,
-    tb_style_combo: HWND,
-    chk_hide_desktop: HWND,
-    chk_tb_run: HWND,
-    chk_tb_pins: HWND,
-    chk_tb_windows: HWND,
-    chk_tb_tray: HWND,
-    chk_tb_vol: HWND,
-    chk_tb_net: HWND,
-    chk_tb_bat: HWND,
-    chk_tb_kb: HWND,
-    chk_tb_clock: HWND,
-    chk_tb_show_desk: HWND,
+    chk_win_key: HWND,
     chk_show_hidden: HWND,
     chk_show_ext: HWND,
     chk_check_updates: HWND,
@@ -93,8 +62,8 @@ pub fn show_settings_dialog(owner: HWND, current: &AppConfig) -> Option<AppConfi
     let _ = register_window_class(SETTINGS_DLG_CLASS, Some(settings_dlg_proc));
     let theme = detect_theme();
     let dpi = window_dpi(owner);
-    let w = scale_dpi(540, dpi);
-    let h = scale_dpi(536, dpi);
+    let w = scale_dpi(520, dpi);
+    let h = scale_dpi(286, dpi);
     let (x, y) = center_over_owner(owner, w, h);
 
     let cls = to_wide(SETTINGS_DLG_CLASS);
@@ -121,8 +90,9 @@ pub fn show_settings_dialog(owner: HWND, current: &AppConfig) -> Option<AppConfi
     let font = create_ui_font(dpi, 9, false);
 
     let pad = scale_dpi(14, dpi);
-    let lbl_w = scale_dpi(150, dpi);
+    let lbl_w = scale_dpi(135, dpi);
     let field_x = pad + lbl_w + scale_dpi(8, dpi);
+    let full_w = w - pad * 2 - scale_dpi(14, dpi);
     let field_w = w - field_x - pad - scale_dpi(14, dpi);
     let row_h = scale_dpi(24, dpi);
     let mut cy = pad;
@@ -149,143 +119,14 @@ pub fn show_settings_dialog(owner: HWND, current: &AppConfig) -> Option<AppConfi
         ],
         usize::from(current.start_menu_style == StartMenuStyle::ClassicWin7),
     );
-    cy += row_h + scale_dpi(8, dpi);
-
-    create_label(hwnd, "&Taskbar mode:", (pad, cy + 3, lbl_w, row_h), font);
-    let tb_style_combo = create_dropdown(
-        hwnd,
-        ID_SET_TB_STYLE,
-        "Taskbar mode",
-        (field_x, cy, field_w, scale_dpi(120, dpi)),
-        &theme,
-        font,
-    )?;
-    add_combo_items(
-        tb_style_combo,
-        &["Standard (Full)", "Uncluttered (Minimal)"],
-        usize::from(current.taskbar_style == TaskbarStyle::Uncluttered),
-    );
-    cy += row_h + scale_dpi(12, dpi);
-
-    let full_w = w - pad * 2 - scale_dpi(14, dpi);
-    let chk_hide_desktop = create_checkbox(
-        hwnd,
-        ID_SET_HIDE_DESKTOP,
-        "&Hide Desktop completely (shell mode — taskbar & apps only)",
-        !current.show_desktop,
-        (pad, cy, full_w, row_h),
-        &theme,
-        font,
-    )?;
     cy += row_h + scale_dpi(10, dpi);
 
-    create_label(
+    let chk_win_key = create_checkbox(
         hwnd,
-        "Taskbar items to show (uncheck to hide):",
-        (pad, cy, full_w, scale_dpi(20, dpi)),
-        font,
-    );
-    cy += scale_dpi(22, dpi);
-
-    let col_w = full_w / 2 - scale_dpi(6, dpi);
-    let col2_x = pad + col_w + scale_dpi(12, dpi);
-    let te = current.taskbar_elements;
-
-    let chk_tb_run = create_checkbox(
-        hwnd,
-        ID_SET_TB_RUN,
-        "Show &Run button",
-        te.show_run_button,
-        (pad, cy, col_w, row_h),
-        &theme,
-        font,
-    )?;
-    let chk_tb_vol = create_checkbox(
-        hwnd,
-        ID_SET_TB_VOL,
-        "Show &Volume",
-        te.show_volume,
-        (col2_x, cy, col_w, row_h),
-        &theme,
-        font,
-    )?;
-    cy += row_h + 2;
-
-    let chk_tb_pins = create_checkbox(
-        hwnd,
-        ID_SET_TB_PINS,
-        "Show &Pinned apps",
-        te.show_pinned_apps,
-        (pad, cy, col_w, row_h),
-        &theme,
-        font,
-    )?;
-    let chk_tb_net = create_checkbox(
-        hwnd,
-        ID_SET_TB_NET,
-        "Show &Network status",
-        te.show_network,
-        (col2_x, cy, col_w, row_h),
-        &theme,
-        font,
-    )?;
-    cy += row_h + 2;
-
-    let chk_tb_windows = create_checkbox(
-        hwnd,
-        ID_SET_TB_WINDOWS,
-        "Show Running &windows",
-        te.show_running_windows,
-        (pad, cy, col_w, row_h),
-        &theme,
-        font,
-    )?;
-    let chk_tb_bat = create_checkbox(
-        hwnd,
-        ID_SET_TB_BAT,
-        "Show &Battery / Power",
-        te.show_battery,
-        (col2_x, cy, col_w, row_h),
-        &theme,
-        font,
-    )?;
-    cy += row_h + 2;
-
-    let chk_tb_tray = create_checkbox(
-        hwnd,
-        ID_SET_TB_TRAY,
-        "Show System &tray icons",
-        te.show_system_tray,
-        (pad, cy, col_w, row_h),
-        &theme,
-        font,
-    )?;
-    let chk_tb_kb = create_checkbox(
-        hwnd,
-        ID_SET_TB_KB,
-        "Show &Keyboard layout",
-        te.show_keyboard,
-        (col2_x, cy, col_w, row_h),
-        &theme,
-        font,
-    )?;
-    cy += row_h + 2;
-
-    let chk_tb_clock = create_checkbox(
-        hwnd,
-        ID_SET_TB_CLOCK,
-        "Show System &Clock",
-        te.show_clock,
-        (pad, cy, col_w, row_h),
-        &theme,
-        font,
-    )?;
-    let chk_tb_show_desk = create_checkbox(
-        hwnd,
-        ID_SET_TB_SHOW_DESK,
-        "Show 'Show &Desktop' button",
-        te.show_desktop_button,
-        (col2_x, cy, col_w, row_h),
+        ID_SET_WIN_KEY,
+        "Open OxiPlorer Start Menu on &Windows key (keeps Alt+Tab and Win+B native)",
+        current.intercept_win_key,
+        (pad, cy, full_w, row_h),
         &theme,
         font,
     )?;
@@ -299,6 +140,8 @@ pub fn show_settings_dialog(owner: HWND, current: &AppConfig) -> Option<AppConfi
     );
     cy += scale_dpi(22, dpi);
 
+    let col_w = full_w / 2 - scale_dpi(6, dpi);
+    let col2_x = pad + col_w + scale_dpi(12, dpi);
     let chk_show_hidden = create_checkbox(
         hwnd,
         ID_SET_SHOW_HIDDEN,
@@ -317,7 +160,7 @@ pub fn show_settings_dialog(owner: HWND, current: &AppConfig) -> Option<AppConfi
         &theme,
         font,
     )?;
-    cy += row_h + scale_dpi(2, dpi);
+    cy += row_h + scale_dpi(4, dpi);
     let chk_check_updates = create_checkbox(
         hwnd,
         ID_SET_CHECK_UPDATES,
@@ -327,7 +170,7 @@ pub fn show_settings_dialog(owner: HWND, current: &AppConfig) -> Option<AppConfi
         &theme,
         font,
     )?;
-    cy += row_h + scale_dpi(14, dpi);
+    cy += row_h + scale_dpi(16, dpi);
 
     let btn_w = scale_dpi(100, dpi);
     let btn_h = scale_dpi(30, dpi);
@@ -356,18 +199,7 @@ pub fn show_settings_dialog(owner: HWND, current: &AppConfig) -> Option<AppConfi
         hwnd,
         font,
         start_combo,
-        tb_style_combo,
-        chk_hide_desktop,
-        chk_tb_run,
-        chk_tb_pins,
-        chk_tb_windows,
-        chk_tb_tray,
-        chk_tb_vol,
-        chk_tb_net,
-        chk_tb_bat,
-        chk_tb_kb,
-        chk_tb_clock,
-        chk_tb_show_desk,
+        chk_win_key,
         chk_show_hidden,
         chk_show_ext,
         chk_check_updates,
@@ -408,33 +240,14 @@ fn settings_commit(state: &Rc<RefCell<SettingsDlgState>>) {
             return;
         };
         let mut updated = s.base_cfg.clone();
-        // SAFETY: Queries ComboBox selections.
+        // SAFETY: Queries ComboBox selection.
         let sm_idx = unsafe { SendMessageW(s.start_combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)) }.0;
-        let tb_idx =
-            unsafe { SendMessageW(s.tb_style_combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)) }.0;
         updated.start_menu_style = if sm_idx == 1 {
             StartMenuStyle::ClassicWin7
         } else {
             StartMenuStyle::Win11
         };
-        updated.taskbar_style = if tb_idx == 1 {
-            TaskbarStyle::Uncluttered
-        } else {
-            TaskbarStyle::Standard
-        };
-        updated.show_desktop = !is_checked(s.chk_hide_desktop);
-        updated.taskbar_elements = TaskbarElements {
-            show_run_button: is_checked(s.chk_tb_run),
-            show_pinned_apps: is_checked(s.chk_tb_pins),
-            show_running_windows: is_checked(s.chk_tb_windows),
-            show_system_tray: is_checked(s.chk_tb_tray),
-            show_volume: is_checked(s.chk_tb_vol),
-            show_network: is_checked(s.chk_tb_net),
-            show_battery: is_checked(s.chk_tb_bat),
-            show_keyboard: is_checked(s.chk_tb_kb),
-            show_clock: is_checked(s.chk_tb_clock),
-            show_desktop_button: is_checked(s.chk_tb_show_desk),
-        };
+        updated.intercept_win_key = is_checked(s.chk_win_key);
         updated.show_hidden = is_checked(s.chk_show_hidden);
         updated.show_extensions = is_checked(s.chk_show_ext);
         updated.check_updates_on_start = is_checked(s.chk_check_updates);

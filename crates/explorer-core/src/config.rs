@@ -52,60 +52,6 @@ pub enum StartMenuStyle {
     ClassicWin7,
 }
 
-/// User-selectable Taskbar density / clutter mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum TaskbarStyle {
-    /// Full taskbar with Start, Run button, pinned apps, running windows, tray, and full OS status.
-    #[default]
-    Standard,
-    /// Clean, uncluttered minimal taskbar (hides standalone Run button, trims redundant labels,
-    /// compact height while preserving full screen-reader accessibility).
-    Uncluttered,
-}
-
-/// Fine-grained visibility toggles for every Taskbar element (configured in Settings).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TaskbarElements {
-    /// Show the standalone Run button next to Start.
-    pub show_run_button: bool,
-    /// Show pinned application buttons.
-    pub show_pinned_apps: bool,
-    /// Show running window buttons.
-    pub show_running_windows: bool,
-    /// Show third-party system tray icons (`TrayNotifyWnd`).
-    pub show_system_tray: bool,
-    /// Show the Volume indicator button.
-    pub show_volume: bool,
-    /// Show the Network indicator button.
-    pub show_network: bool,
-    /// Show the Battery/Power indicator button.
-    pub show_battery: bool,
-    /// Show the Keyboard layout / IME indicator button.
-    pub show_keyboard: bool,
-    /// Show the System Clock button.
-    pub show_clock: bool,
-    /// Show the far-right Show Desktop button.
-    pub show_desktop_button: bool,
-}
-
-impl Default for TaskbarElements {
-    fn default() -> Self {
-        Self {
-            show_run_button: true,
-            show_pinned_apps: true,
-            show_running_windows: true,
-            show_system_tray: true,
-            show_volume: true,
-            show_network: true,
-            show_battery: true,
-            show_keyboard: true,
-            show_clock: true,
-            show_desktop_button: true,
-        }
-    }
-}
-
 /// Persisted user configuration for `OxiPlorer`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -118,8 +64,6 @@ pub struct AppConfig {
     pub saved_remotes: Vec<String>,
     /// Pinned Start Menu entries.
     pub start_pins: Vec<PinnedApp>,
-    /// Pinned Taskbar entries.
-    pub taskbar_pins: Vec<PinnedApp>,
     /// Most-recently-used commands in the `Win+R` Run dialog.
     pub run_mru: Vec<String>,
     /// Whether hidden and system files are displayed.
@@ -134,12 +78,8 @@ pub struct AppConfig {
     pub sort: SortSpec,
     /// Active Start Menu style (`Win11` or `ClassicWin7`).
     pub start_menu_style: StartMenuStyle,
-    /// Active Taskbar density style (`Standard` or `Uncluttered`).
-    pub taskbar_style: TaskbarStyle,
-    /// Whether the Desktop icon surface is shown in `--shell` mode (`false` hides Desktop fully).
-    pub show_desktop: bool,
-    /// Per-element visibility toggles for the Taskbar.
-    pub taskbar_elements: TaskbarElements,
+    /// Intercept bare `Win` key taps in `--start-menu` companion mode (keeps `Win+*` & `Alt+Tab` native).
+    pub intercept_win_key: bool,
 }
 
 impl Default for AppConfig {
@@ -149,7 +89,6 @@ impl Default for AppConfig {
             saved_network: Vec::new(),
             saved_remotes: Vec::new(),
             start_pins: Vec::new(),
-            taskbar_pins: Vec::new(),
             run_mru: Vec::new(),
             show_hidden: false,
             show_extensions: true,
@@ -157,9 +96,7 @@ impl Default for AppConfig {
             view_mode: ViewMode::Details,
             sort: SortSpec::default(),
             start_menu_style: StartMenuStyle::Win11,
-            taskbar_style: TaskbarStyle::Standard,
-            show_desktop: true,
-            taskbar_elements: TaskbarElements::default(),
+            intercept_win_key: true,
         }
     }
 }

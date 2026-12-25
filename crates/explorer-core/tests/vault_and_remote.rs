@@ -236,33 +236,25 @@ lrwxrwxrwx   1 user group       11 Mar 01 09:00 latest -> Projects
 }
 
 #[test]
-fn test_config_taskbar_and_desktop_customization_roundtrip() {
-    use explorer_core::{AppConfig, TaskbarElements};
+fn test_config_loads_legacy_shell_fields_and_defaults_win_key() {
+    use explorer_core::{AppConfig, StartMenuStyle};
 
     let dir = tempfile::tempdir().expect("tempdir");
     let cfg_path = dir.path().join("config.json");
-    let mut cfg = AppConfig::default();
-    assert!(cfg.show_desktop);
-    assert!(cfg.taskbar_elements.show_clock);
-    assert!(cfg.taskbar_elements.show_volume);
+    fs::write(
+        &cfg_path,
+        r#"{
+            "start_menu_style": "ClassicWin7",
+            "taskbar_style": "Uncluttered",
+            "show_desktop": false,
+            "taskbar_elements": { "show_clock": true }
+        }"#,
+    )
+    .expect("write legacy config");
 
-    cfg.show_desktop = false;
-    cfg.taskbar_elements = TaskbarElements {
-        show_run_button: false,
-        show_pinned_apps: false,
-        show_running_windows: true,
-        show_system_tray: true,
-        show_volume: false,
-        show_network: true,
-        show_battery: false,
-        show_keyboard: false,
-        show_clock: true,
-        show_desktop_button: false,
-    };
-    cfg.save(&cfg_path).expect("save config");
     let loaded = AppConfig::load(&cfg_path);
-    assert!(!loaded.show_desktop);
-    assert_eq!(loaded.taskbar_elements, cfg.taskbar_elements);
+    assert_eq!(loaded.start_menu_style, StartMenuStyle::ClassicWin7);
+    assert!(loaded.intercept_win_key);
 }
 
 #[test]

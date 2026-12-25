@@ -1,10 +1,10 @@
-//! UWP/MSIX `FOLDERID_AppsFolder` enumeration & activation plus Win32 Start Menu / Taskbar seeds.
+//! UWP/MSIX `FOLDERID_AppsFolder` enumeration & activation plus Win32 Start Menu shortcuts.
 
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use explorer_core::{AppEntry, AppTarget, PinnedApp};
+use explorer_core::{AppEntry, AppTarget};
 use windows::core::{Interface, GUID, PCWSTR};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_LOCAL_SERVER};
@@ -124,44 +124,6 @@ pub fn enumerate_start_menu_shortcuts() -> Vec<AppEntry> {
         collect_shortcuts_recursive(&root, 0, &mut seen, &mut entries);
     }
     entries
-}
-
-/// Reads existing Windows Taskbar pinned `.lnk` shortcuts as initial seed pins for first run.
-#[must_use]
-pub fn enumerate_taskbar_pinned_seed() -> Vec<PinnedApp> {
-    let Some(appdata) = std::env::var_os("APPDATA") else {
-        return Vec::new();
-    };
-    let dir = PathBuf::from(appdata)
-        .join("Microsoft")
-        .join("Internet Explorer")
-        .join("Quick Launch")
-        .join("User Pinned")
-        .join("TaskBar");
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut pins = Vec::new();
-    for entry in rd.filter_map(Result::ok) {
-        let path = entry.path();
-        if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
-        {
-            let name = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if !name.is_empty() {
-                pins.push(PinnedApp {
-                    name,
-                    target: AppTarget::Win32Path(path),
-                });
-            }
-        }
-    }
-    pins
 }
 
 fn collect_shortcuts_recursive(

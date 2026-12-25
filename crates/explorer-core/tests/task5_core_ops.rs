@@ -5,9 +5,7 @@ use std::sync::atomic::AtomicBool;
 
 use explorer_core::archive::{compress_to_zip, extract_zip};
 use explorer_core::cli::{is_virtual_clsid, parse_cli_args, CliCommand};
-use explorer_core::config::{
-    AppConfig, AppTarget, PinnedApp, StartMenuStyle, TaskbarStyle, ViewMode,
-};
+use explorer_core::config::{AppConfig, AppTarget, PinnedApp, StartMenuStyle, ViewMode};
 use explorer_core::nav::{Location, TabManager};
 use explorer_core::ops::{FileOpBackend, StdFsOpBackend, UndoStack};
 use explorer_core::{SortColumn, SortDirection, SortSpec};
@@ -111,10 +109,6 @@ fn test_config_json_roundtrip() {
                 target: AppTarget::Win32Path(PathBuf::from(r"C:\Windows\System32\cmd.exe")),
             },
         ],
-        taskbar_pins: vec![PinnedApp {
-            name: "Explorer".to_string(),
-            target: AppTarget::Win32Path(PathBuf::from(r"D:\aakash\explorer\rexplorer.exe")),
-        }],
         run_mru: vec!["wt".to_string(), "notepad".to_string()],
         show_hidden: true,
         show_extensions: true,
@@ -125,7 +119,7 @@ fn test_config_json_roundtrip() {
             folders_first: true,
         },
         start_menu_style: StartMenuStyle::ClassicWin7,
-        taskbar_style: TaskbarStyle::Uncluttered,
+        intercept_win_key: false,
         ..AppConfig::default()
     };
 
@@ -136,7 +130,7 @@ fn test_config_json_roundtrip() {
     let missing = AppConfig::load(&dir.path().join("missing.json"));
     assert_eq!(missing.view_mode, ViewMode::Details);
     assert_eq!(missing.start_menu_style, StartMenuStyle::Win11);
-    assert_eq!(missing.taskbar_style, TaskbarStyle::Standard);
+    assert!(missing.intercept_win_key);
 }
 
 #[test]
@@ -192,16 +186,26 @@ fn test_cli_parse_select_quotes_commas_and_clsid_delegation() {
         CliCommand::DelegateClsid("shell:::{26EE0668-A00A-44D7-9371-BEB064C98683}".to_string())
     );
 
-    let shell_prev = parse_cli_args(["rexplorer.exe", "--shell", "--preview"].map(String::from));
-    assert_eq!(shell_prev, CliCommand::Shell { preview: true });
+    assert_eq!(
+        parse_cli_args(["oxiplorer.exe", "--start-menu"].map(String::from)),
+        CliCommand::StartMenu
+    );
+    assert_eq!(
+        parse_cli_args(["oxiplorer.exe", "--stop-start-menu"].map(String::from)),
+        CliCommand::StopStartMenu
+    );
+    assert_eq!(
+        parse_cli_args(["oxiplorer.exe", "--install-start-menu"].map(String::from)),
+        CliCommand::InstallStartMenu
+    );
+    assert_eq!(
+        parse_cli_args(["oxiplorer.exe", "--uninstall-start-menu"].map(String::from)),
+        CliCommand::UninstallStartMenu
+    );
 
     let set_def = parse_cli_args(["rexplorer.exe", "set-default-explorer"].map(String::from));
     assert_eq!(set_def, CliCommand::SetDefaultExplorer);
 
-    assert_eq!(
-        parse_cli_args(["rexplorer.exe", "--shell-install"].map(String::from)),
-        CliCommand::ShellInstall
-    );
     assert_eq!(
         parse_cli_args(["rexplorer.exe", "--shell-uninstall"].map(String::from)),
         CliCommand::ShellUninstall

@@ -7,7 +7,6 @@ pub mod icons;
 pub mod ipc;
 pub mod listview;
 pub mod logon;
-pub mod sensors;
 pub mod shell_hooks;
 pub mod shell_ops;
 pub mod shell_switch;
@@ -15,8 +14,8 @@ pub mod theme;
 pub mod treeview;
 pub mod uia;
 pub mod uwp;
-pub mod wallpaper;
 pub mod win_auth;
+pub mod win_key_hook;
 pub mod window;
 
 use thiserror::Error;

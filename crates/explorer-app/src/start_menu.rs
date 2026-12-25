@@ -12,7 +12,7 @@ use explorer_core::{
     AppConfig, AppEntry, AppIndex, AppTarget, Location, PinnedApp, StartMenuStyle,
 };
 use explorer_win32::logon::{execute_power_action, PowerAction};
-use explorer_win32::shell_hooks::primary_monitor_rect;
+use explorer_win32::shell_hooks::{primary_work_area, stock_taskbar_rect};
 use explorer_win32::shell_ops::shell_execute;
 use explorer_win32::theme::{apply_control_theme, apply_window_theme, detect_theme, ThemeState};
 use explorer_win32::uia::{set_accessible_name, UiaAnnouncer};
@@ -32,10 +32,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GetClientRect, GetCursorPos, GetNextDlgTabItem, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextW, IsChild, IsWindow, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    TrackPopupMenuEx, BM_CLICK, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, LBN_DBLCLK,
-    LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, MF_STRING, MSG,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_COMMAND,
+    GetWindowTextW, IsChild, IsWindow, IsWindowVisible, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, TrackPopupMenuEx, BM_CLICK, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, HMENU,
+    LBN_DBLCLK, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, MF_STRING,
+    MSG, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_COMMAND,
     WM_ERASEBKGND, WM_KEYDOWN, WM_NCDESTROY, WM_SETFOCUS, WM_SETFONT, WM_SETREDRAW, WS_BORDER,
     WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
@@ -151,24 +151,28 @@ impl StartMenuWindow {
             StartMenuStyle::Win11 => (460, 540),
             StartMenuStyle::ClassicWin7 => (520, 560),
         };
-        let pm = primary_monitor_rect();
+        let work = primary_work_area();
+        let stock_tb = stock_taskbar_rect();
         let mut tb_rc = RECT::default();
-        // SAFETY: Queries taskbar screen rect if anchor HWND is non-null.
-        let has_tb = !anchor_taskbar.0.is_null()
+        // SAFETY: Queries anchor rect only when visible (hidden `OxiPlorerStartHost` docks to stock taskbar).
+        let has_visible_anchor = !anchor_taskbar.0.is_null()
+            && unsafe { IsWindowVisible(anchor_taskbar) }.as_bool()
             && unsafe { GetWindowRect(anchor_taskbar, &mut tb_rc) }.is_ok();
-        let bottom_limit = if has_tb {
+        let bottom_limit = if has_visible_anchor {
             tb_rc.top - 4
+        } else if let Some(tb) = stock_tb.filter(|tb| tb.top > work.top + 200) {
+            tb.top - 4
         } else {
-            pm.bottom - 56
+            work.bottom - 4
         };
-        let max_h = (bottom_limit - pm.top - 8).max(scale_dpi(340, dpi));
-        let width = scale_dpi(base_w, dpi).min((pm.right - pm.left - 16).max(320));
+        let max_h = (bottom_limit - work.top - 8).max(scale_dpi(340, dpi));
+        let width = scale_dpi(base_w, dpi).min((work.right - work.left - 16).max(320));
         let height = scale_dpi(base_h, dpi).min(max_h);
 
-        let (x, y) = if has_tb {
-            (tb_rc.left + 8, (tb_rc.top - height - 4).max(pm.top + 8))
+        let (x, y) = if has_visible_anchor {
+            (tb_rc.left + 8, (tb_rc.top - height - 4).max(work.top + 8))
         } else {
-            (pm.left + 8, (bottom_limit - height).max(pm.top + 8))
+            (work.left + 8, (bottom_limit - height).max(work.top + 8))
         };
 
         let cls = to_wide(START_MENU_CLASS);
@@ -719,7 +723,6 @@ fn show_item_context_menu_modal(state_rc: &Rc<RefCell<StartMenuWindow>>, from_ke
         (2, "Run as &administrator"),
         (3, "Open file &location"),
         (4, "Pin to &Start"),
-        (5, "Pin to &Taskbar"),
     ] {
         let w = to_wide(label);
         // SAFETY: Appends menu item to owned popup menu.
@@ -773,23 +776,6 @@ fn show_item_context_menu_modal(state_rc: &Rc<RefCell<StartMenuWindow>>, from_ke
                 if crate::preferences::save(hwnd, &updated) {
                     *config.borrow_mut() = updated;
                     UiaAnnouncer::announce(hwnd, "Pinned to Start");
-                }
-            }
-        }
-        5 => {
-            let mut updated = config.borrow().clone();
-            if !updated
-                .taskbar_pins
-                .iter()
-                .any(|p| p.name == entry.display_name)
-            {
-                updated.taskbar_pins.push(PinnedApp {
-                    name: entry.display_name,
-                    target: entry.target,
-                });
-                if crate::preferences::save(hwnd, &updated) {
-                    *config.borrow_mut() = updated;
-                    UiaAnnouncer::announce(hwnd, "Pinned to Taskbar");
                 }
             }
         }

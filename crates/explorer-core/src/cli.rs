@@ -18,20 +18,21 @@ pub enum CliCommand {
     },
     /// Virtual shell namespace CLSID (`::{...}` or `shell:::{...}`) delegated safely to Windows.
     DelegateClsid(String),
-    /// Run full shell session (`--shell` or safe side-by-side `--shell --preview`).
-    Shell {
-        /// Non-invasive preview mode (alternate window classes, no Winlogon/workarea takeover).
-        preview: bool,
-    },
-    /// Register `rexplorer.exe --shell` in per-user `HKCU\...\Winlogon\Shell`.
-    ShellInstall,
-    /// Remove per-user `HKCU\...\Winlogon\Shell` override.
+    /// Run the standalone Start Menu companion alongside stock Windows `explorer.exe`.
+    StartMenu,
+    /// Gracefully stop a running Start Menu companion instance.
+    StopStartMenu,
+    /// Register `--start-menu` to launch at sign-in (`HKCU\...\CurrentVersion\Run`).
+    InstallStartMenu,
+    /// Remove `--start-menu` sign-in startup registration.
+    UninstallStartMenu,
+    /// Remove legacy per-user `HKCU\...\Winlogon\Shell` override from older releases.
     ShellUninstall,
-    /// Print current per-user shell and default-explorer registration status.
+    /// Print current per-user shell, Start Menu companion, and default-explorer status.
     ShellStatus,
     /// Restore Windows default shell and immediately launch `C:\Windows\explorer.exe`.
     RestoreWindowsShell,
-    /// Opt-in per-user default folder handler (`HKCU\Software\Classes\Folder|Directory|Drive`).
+    /// Register per-user default folder handler (`HKCU\Software\Classes\Folder|Directory|Drive`).
     SetDefaultExplorer,
     /// Remove per-user default folder handler overrides.
     UnsetDefaultExplorer,
@@ -51,7 +52,6 @@ pub fn is_virtual_clsid(arg: &str) -> bool {
     lower.starts_with("::{")
         || lower.starts_with("shell:::{")
         || lower.starts_with("shell:")
-            && !lower.starts_with("shell-install")
             && !lower.starts_with("shell-uninstall")
             && !lower.starts_with("shell-status")
 }
@@ -61,8 +61,6 @@ pub fn is_virtual_clsid(arg: &str) -> bool {
 pub fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> CliCommand {
     let items: Vec<String> = args.into_iter().skip(1).collect();
 
-    let mut shell_mode = false;
-    let mut preview = false;
     let mut new_window = false;
     let mut synthetic_1m = false;
     let mut select: Option<PathBuf> = None;
@@ -77,15 +75,11 @@ pub fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> CliCommand {
             "--help" | "-h" | "/?" | "/h" | "help" => return CliCommand::Help,
             "--version" | "-v" | "-V" => return CliCommand::Version,
             "--check-update" | "check-update" => return CliCommand::CheckUpdate,
-            "--shell" => {
-                shell_mode = true;
-                i += 1;
-                continue;
-            }
-            "--preview" => {
-                preview = true;
-                i += 1;
-                continue;
+            "--start-menu" | "start-menu" => return CliCommand::StartMenu,
+            "--stop-start-menu" | "stop-start-menu" => return CliCommand::StopStartMenu,
+            "--install-start-menu" | "install-start-menu" => return CliCommand::InstallStartMenu,
+            "--uninstall-start-menu" | "uninstall-start-menu" => {
+                return CliCommand::UninstallStartMenu;
             }
             "--new-window" | "/n" | "/n," => {
                 new_window = true;
@@ -97,7 +91,6 @@ pub fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> CliCommand {
                 i += 1;
                 continue;
             }
-            "shell-install" | "--shell-install" => return CliCommand::ShellInstall,
             "shell-uninstall" | "--shell-uninstall" => return CliCommand::ShellUninstall,
             "shell-status" | "--shell-status" => return CliCommand::ShellStatus,
             "--restore-windows-shell" | "restore-windows-shell" => {
@@ -168,10 +161,6 @@ pub fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> CliCommand {
         }
 
         i += 1;
-    }
-
-    if shell_mode {
-        return CliCommand::Shell { preview };
     }
 
     CliCommand::Open {

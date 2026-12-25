@@ -21,12 +21,15 @@ use crate::{Win32Error, Win32Result};
 const FOLDER_CLASSES: [&str; 3] = ["Folder", "Directory", "Drive"];
 const WIN_E_CLSID: &str = r"CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}";
 const MANAGED_MARKER: &str = "OxiPlorerManaged";
+const START_MENU_RUN_NAME: &str = "OxiPlorerStartMenu";
 
 /// Parameterized HKCU registry paths and recovery directory (allows full isolated testing).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellRegistryPaths {
-    /// HKCU subkey holding the per-user `Shell` value.
+    /// HKCU subkey holding legacy per-user `Shell` value (kept for safe rollback).
     pub winlogon_subkey: String,
+    /// HKCU subkey holding per-user sign-in `Run` entries (Start Menu companion autostart).
+    pub run_subkey: String,
     /// HKCU prefix holding per-user shell class overrides (`Folder`, `Directory`, `Drive`).
     pub classes_prefix: String,
     /// Directory where `restore-windows-explorer.bat` and `.reg` are written.
@@ -34,7 +37,7 @@ pub struct ShellRegistryPaths {
 }
 
 impl ShellRegistryPaths {
-    /// Production HKCU paths (`Winlogon`, `Software\Classes`, `%LOCALAPPDATA%\oxiplorer`).
+    /// Production HKCU paths (`Winlogon`, `Run`, `Software\Classes`, `%LOCALAPPDATA%\oxiplorer`).
     #[must_use]
     pub fn production_defaults() -> Self {
         let recovery_dir = std::env::var_os("LOCALAPPDATA")
@@ -43,6 +46,7 @@ impl ShellRegistryPaths {
             .join("oxiplorer");
         Self {
             winlogon_subkey: r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon".to_string(),
+            run_subkey: r"Software\Microsoft\Windows\CurrentVersion\Run".to_string(),
             classes_prefix: r"Software\Classes".to_string(),
             recovery_dir,
         }
@@ -61,15 +65,17 @@ impl ShellRegistryPaths {
     }
 }
 
-/// Snapshot of per-user shell and default file explorer registration status.
+/// Snapshot of per-user shell, Start Menu autostart, and default file explorer status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellSwitchStatus {
     /// Current `HKCU\...\Winlogon\Shell` string, if present.
     pub shell_value: Option<String>,
-    /// `true` when `HKCU\...\Winlogon\Shell` is configured to launch `rexplorer --shell`.
+    /// `true` when legacy `HKCU\...\Winlogon\Shell` points to OxiPlorer.
     pub is_rexplorer_shell: bool,
-    /// `true` when `Folder`, `Directory`, and `Drive` open handlers are registered to `rexplorer`.
+    /// `true` when `Folder`, `Directory`, and `Drive` open handlers are registered to OxiPlorer.
     pub is_default_explorer: bool,
+    /// `true` when the Start Menu companion is set to launch at sign-in (`HKCU\...\Run`).
+    pub is_start_menu_autostart: bool,
     /// Path to `restore-windows-explorer.bat`.
     pub recovery_bat: PathBuf,
     /// Path to `restore-windows-explorer.reg`.
@@ -279,16 +285,33 @@ fn register(paths: &ShellRegistryPaths, exe_path: &Path, login_shell: bool) -> W
     Ok(())
 }
 
-/// Write recovery files before opting into the per-user login shell.
-pub fn install_shell(
-    paths: &ShellRegistryPaths,
-    exe_path: &Path,
-) -> Win32Result<ShellSwitchStatus> {
-    register(paths, exe_path, true)?;
-    query_shell_status(paths)
+/// Registers `--start-menu` under per-user `HKCU\...\CurrentVersion\Run` (reversible;
+/// keeps stock Windows Taskbar, `Alt+Tab`, and `Win+B` untouched).
+pub fn set_start_menu_autostart(paths: &ShellRegistryPaths, exe_path: &Path) -> Win32Result<()> {
+    if !exe_path.is_file() {
+        return Err(Win32Error::InvalidInput(format!(
+            "executable does not exist: {}",
+            exe_path.display()
+        )));
+    }
+    let canonical = fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
+    let exe = strip_verbatim_prefix(&canonical);
+    let cmd = format!("\"{exe}\" --start-menu");
+    write_hkcu_text(&paths.run_subkey, START_MENU_RUN_NAME, &cmd, false)
 }
 
-/// Restore the prior per-user shell only if the current one is still ours.
+/// Removes OxiPlorer's Start Menu companion sign-in entry from `HKCU\...\CurrentVersion\Run`.
+pub fn unset_start_menu_autostart(paths: &ShellRegistryPaths) -> Win32Result<()> {
+    delete_hkcu_value(&paths.run_subkey, START_MENU_RUN_NAME)
+}
+
+/// Returns `true` when `HKCU\...\CurrentVersion\Run\OxiPlorerStartMenu` points to `--start-menu`.
+pub fn is_start_menu_autostart(paths: &ShellRegistryPaths) -> Win32Result<bool> {
+    Ok(read_hkcu_text(&paths.run_subkey, START_MENU_RUN_NAME)?
+        .is_some_and(|v| !v.expand && v.text.contains("--start-menu")))
+}
+
+/// Restore the prior per-user login shell only if the current one is still ours.
 pub fn uninstall_shell(paths: &ShellRegistryPaths) -> Win32Result<()> {
     shell_setting(paths, "").restore()
 }
@@ -320,7 +343,7 @@ pub fn unset_default_explorer(paths: &ShellRegistryPaths) -> Win32Result<()> {
     Ok(())
 }
 
-/// Queries current per-user shell and default file explorer status.
+/// Queries current per-user shell, Start Menu companion autostart, and default explorer status.
 pub fn query_shell_status(paths: &ShellRegistryPaths) -> Win32Result<ShellSwitchStatus> {
     let shell = shell_setting(paths, "");
     let mut is_default_explorer = true;
@@ -333,6 +356,7 @@ pub fn query_shell_status(paths: &ShellRegistryPaths) -> Win32Result<ShellSwitch
         shell_value: shell.current()?.map(|v| v.text),
         is_rexplorer_shell: shell.is_active()?,
         is_default_explorer,
+        is_start_menu_autostart: is_start_menu_autostart(paths)?,
         recovery_bat: paths.recovery_bat_path(),
         recovery_reg: paths.recovery_reg_path(),
     })

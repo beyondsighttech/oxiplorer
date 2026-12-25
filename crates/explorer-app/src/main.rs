@@ -1,19 +1,17 @@
-//! `OxiPlorer` (`oxiplorer.exe`) — Native Rust Windows 11 + Classic File Explorer and Full Windows Shell.
+//! `OxiPlorer` (`oxiplorer.exe`) — Fast, screen-reader-first native Rust Windows File Explorer
+//! and Classic Start Menu companion (keeps Windows Taskbar, `Alt+Tab`, and `Win+B` native).
 
 #![windows_subsystem = "windows"]
 
 mod address_bar;
-mod desktop_window;
 mod dialogs;
 mod explorer_window;
 mod preferences;
-mod quick_link;
 mod run_dialog;
 mod settings_dialog;
-mod shell_session;
+mod start_companion;
 mod start_menu;
 mod tab_bar;
-mod taskbar_window;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -27,8 +25,8 @@ use explorer_win32::ipc::{
 };
 use explorer_win32::shell_ops::shell_execute;
 use explorer_win32::shell_switch::{
-    install_shell, query_shell_status, restore_windows_shell, set_default_explorer,
-    uninstall_shell, unset_default_explorer, ShellRegistryPaths,
+    query_shell_status, restore_windows_shell, set_default_explorer, set_start_menu_autostart,
+    uninstall_shell, unset_default_explorer, unset_start_menu_autostart, ShellRegistryPaths,
 };
 use explorer_win32::window::ComStaGuard;
 use std::io::Write;
@@ -46,7 +44,7 @@ use crate::explorer_window::{
     active_explorer_hwnd, handle_explorer_message_shortcut, open_tab_in_window,
     set_quit_on_last_close, ExplorerWindow,
 };
-use crate::shell_session::ShellSession;
+use crate::start_companion::StartCompanion;
 
 const WM_APP_IPC_WAKE: u32 = WM_APP + 100;
 
@@ -66,7 +64,7 @@ fn attach_parent_console_for_cli() {
 
 fn print_cli_help() {
     println!(
-        "OxiPlorer v{} — Native Rust Windows File Explorer & Shell\n\
+        "OxiPlorer v{} — Native Rust Windows File Explorer & Classic Start Menu\n\
          \n\
          USAGE:\n\
          \toxiplorer.exe [OPTIONS] [PATH]\n\
@@ -77,14 +75,15 @@ fn print_cli_help() {
          \t--new-window, /n           Open in a new File Explorer window\n\
          \t/select,<PATH>             Open parent folder and select PATH\n\
          \t--synthetic-1m             Load 1,000,000 virtual rows for stress/UIA testing\n\
-         \t--shell                    Run full Windows Desktop + Taskbar + Start Menu shell\n\
-         \t--shell --preview          Safe side-by-side shell preview (no registry edits)\n\
-         \t--shell-install            Install OxiPlorer as per-user HKCU Windows shell\n\
-         \t--shell-uninstall          Remove per-user HKCU Winlogon Shell override\n\
-         \t--shell-status             Show current HKCU shell & default-explorer status\n\
-         \t--restore-windows-shell    Restore Windows Explorer shell immediately\n\
-         \t--set-default-explorer     Register as per-user default folder handler\n\
+         \t--start-menu               Run Start Menu companion (keeps Windows Taskbar, Alt+Tab & Win+B native)\n\
+         \t--stop-start-menu          Stop running Start Menu companion\n\
+         \t--install-start-menu       Launch Start Menu companion automatically at sign-in (HKCU Run)\n\
+         \t--uninstall-start-menu     Remove Start Menu companion sign-in startup entry\n\
+         \t--set-default-explorer     Register as per-user default folder handler (HKCU)\n\
          \t--unset-default-explorer   Remove per-user default folder handler\n\
+         \t--shell-uninstall          Roll back any legacy HKCU Winlogon Shell override\n\
+         \t--shell-status             Show current HKCU registration status\n\
+         \t--restore-windows-shell    Roll back all overrides and launch C:\\Windows\\explorer.exe\n\
          \t--check-update             Check GitHub Releases for a newer version",
         explorer_core::version()
     );
@@ -131,7 +130,9 @@ fn main() -> Result<()> {
             let _ = std::io::stdout().flush();
             return Ok(());
         }
-        CliCommand::ShellInstall
+        CliCommand::StopStartMenu
+        | CliCommand::InstallStartMenu
+        | CliCommand::UninstallStartMenu
         | CliCommand::ShellUninstall
         | CliCommand::ShellStatus
         | CliCommand::RestoreWindowsShell
@@ -175,7 +176,7 @@ fn main() -> Result<()> {
             new_window,
             synthetic_1m,
         } => run_standalone_explorer(location, select, new_window, synthetic_1m),
-        CliCommand::Shell { preview } => ShellSession::run(preview),
+        CliCommand::StartMenu => StartCompanion::run(),
         _ => Ok(()),
     }
 }
@@ -184,16 +185,24 @@ fn run_cli_subcommand(cmd: &CliCommand) -> Result<()> {
     let paths = ShellRegistryPaths::production_defaults();
     let exe = std::env::current_exe()?;
     match cmd {
-        CliCommand::ShellInstall => {
-            let status = install_shell(&paths, &exe)?;
-            println!("Installed OxiPlorer as per-user HKCU Windows shell.");
-            println!("Recovery batch script: {}", status.recovery_bat.display());
-            println!("Recovery registry file: {}", status.recovery_reg.display());
-            println!("Sign out and sign back in to start the OxiPlorer shell.");
+        CliCommand::StopStartMenu => {
+            if StartCompanion::stop_running()? {
+                println!("Stopped OxiPlorer Start Menu companion.");
+            } else {
+                println!("OxiPlorer Start Menu companion is not running.");
+            }
+        }
+        CliCommand::InstallStartMenu => {
+            set_start_menu_autostart(&paths, &exe)?;
+            println!("Enabled OxiPlorer Start Menu companion at sign-in (HKCU Run).");
+        }
+        CliCommand::UninstallStartMenu => {
+            unset_start_menu_autostart(&paths)?;
+            println!("Removed OxiPlorer Start Menu companion sign-in entry.");
         }
         CliCommand::ShellUninstall => {
             uninstall_shell(&paths)?;
-            println!("Rolled back any OxiPlorer login shell override.");
+            println!("Rolled back any legacy OxiPlorer login shell override.");
         }
         CliCommand::ShellStatus => {
             let status = query_shell_status(&paths)?;
@@ -201,8 +210,12 @@ fn run_cli_subcommand(cmd: &CliCommand) -> Result<()> {
                 "HKCU Shell value: {}",
                 status.shell_value.as_deref().unwrap_or("<Windows default>")
             );
-            println!("OxiPlorer shell active: {}", status.is_rexplorer_shell);
+            println!("Legacy login shell active: {}", status.is_rexplorer_shell);
             println!("Default folder handler: {}", status.is_default_explorer);
+            println!(
+                "Start Menu companion autostart: {}",
+                status.is_start_menu_autostart
+            );
             println!("Recovery .bat: {}", status.recovery_bat.display());
             println!("Recovery .reg: {}", status.recovery_reg.display());
         }

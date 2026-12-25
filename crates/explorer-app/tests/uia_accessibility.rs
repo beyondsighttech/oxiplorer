@@ -22,7 +22,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_CONTROLTYPE_ID,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_F4, VK_HOME, VK_RETURN, VK_RIGHT,
+    VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_F4, VK_HOME, VK_RETURN,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F6, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -98,10 +98,16 @@ impl Drop for ChildGuard {
     }
 }
 
-fn find_window_for_pid(pid: u32, expected_class: &str, timeout: Duration) -> HWND {
+fn find_window_for_pid_opt_vis(
+    pid: u32,
+    expected_class: &str,
+    require_visible: bool,
+    timeout: Duration,
+) -> HWND {
     struct Search {
         pid: u32,
         class_name: String,
+        require_visible: bool,
         found: Option<HWND>,
     }
 
@@ -111,7 +117,7 @@ fn find_window_for_pid(pid: u32, expected_class: &str, timeout: Duration) -> HWN
         let mut wpid = 0u32;
         // SAFETY: Queries window owning process ID.
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut wpid)) };
-        if wpid != s.pid || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        if wpid != s.pid || (s.require_visible && !unsafe { IsWindowVisible(hwnd) }.as_bool()) {
             return BOOL(1);
         }
         let mut buf = [0u16; 128];
@@ -130,6 +136,7 @@ fn find_window_for_pid(pid: u32, expected_class: &str, timeout: Duration) -> HWN
         let mut s = Search {
             pid,
             class_name: expected_class.to_string(),
+            require_visible,
             found: None,
         };
         // SAFETY: Enumerates top-level windows with stack `Search` pointer.
@@ -139,7 +146,11 @@ fn find_window_for_pid(pid: u32, expected_class: &str, timeout: Duration) -> HWN
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("timed out finding visible window class '{expected_class}' for PID {pid}");
+    panic!("timed out finding window class '{expected_class}' for PID {pid}");
+}
+
+fn find_window_for_pid(pid: u32, expected_class: &str, timeout: Duration) -> HWND {
+    find_window_for_pid_opt_vis(pid, expected_class, true, timeout)
 }
 
 fn create_uia() -> IUIAutomation {
@@ -431,80 +442,24 @@ fn test_uia_empty_folder_and_1m_virtual_rows_no_hang() {
     big_child.close_and_wait_exit_zero(big_hwnd, Duration::from_secs(5));
 }
 
-#[test]
-fn test_uia_shell_preview_smoke() {
-    let _lock = UIA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _com = ComGuard::init();
-    let exe = env!("CARGO_BIN_EXE_oxiplorer");
-
-    let mut child = ChildGuard::spawn(Command::new(exe).arg("--shell").arg("--preview"));
-    let tb_hwnd = find_window_for_pid(
+fn start_companion(config: explorer_core::AppConfig) -> (ChildGuard, HWND) {
+    let profile = TempDir::new().unwrap();
+    config
+        .save(&profile.path().join("oxiplorer/config.json"))
+        .unwrap();
+    let process = Command::new(env!("CARGO_BIN_EXE_oxiplorer"))
+        .arg("--start-menu")
+        .env("APPDATA", profile.path())
+        .spawn()
+        .unwrap();
+    let child = ChildGuard(Some(process), profile);
+    let host = find_window_for_pid_opt_vis(
         child.id(),
-        "OxiPlorerPreview_TrayWnd",
+        "OxiPlorerStartHost",
+        false,
         Duration::from_secs(10),
     );
-
-    let uia = create_uia();
-    // SAFETY: Wraps preview taskbar HWND in UIA element.
-    let tb_root = unsafe { uia.ElementFromHandle(tb_hwnd) }.expect("ElementFromHandle taskbar");
-    let children = direct_children_info(&uia, &tb_root);
-
-    let has_start = children
-        .iter()
-        .any(|(ct, name, _)| *ct == UIA_ButtonControlTypeId && name == "Start");
-    let has_tray = children.iter().any(|(_, name, _)| name == "System tray");
-    let has_clock = children
-        .iter()
-        .any(|(ct, name, _)| *ct == UIA_ButtonControlTypeId && name.starts_with("Clock "));
-    assert!(
-        has_start && has_tray && has_clock,
-        "preview taskbar missing accessible Start/System tray/Clock; found: {:?}",
-        children
-            .iter()
-            .map(|(ct, n, _)| (ct.0, n.as_str()))
-            .collect::<Vec<_>>()
-    );
-
-    // Verify invoking Start button in `--shell --preview` opens the accessible Start Menu.
-    let start_btn = children
-        .iter()
-        .find(|(ct, name, _)| *ct == UIA_ButtonControlTypeId && name == "Start")
-        .map(|(_, _, el)| el.clone())
-        .expect("Start button element");
-    // SAFETY: Queries native HWND of Start button and clicks it via `BM_CLICK`.
-    if let Ok(start_hwnd) = unsafe { start_btn.CurrentNativeWindowHandle() } {
-        if !start_hwnd.0.is_null() {
-            // SAFETY: Sends standard button click to open Start Menu.
-            let _ = unsafe {
-                PostMessageW(
-                    HWND(start_hwnd.0 as *mut _),
-                    windows::Win32::UI::WindowsAndMessaging::BM_CLICK,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-            };
-            let start_menu_hwnd =
-                find_window_for_pid(child.id(), "OxiPlorerStartMenu", Duration::from_secs(5));
-            // SAFETY: Wraps live Start Menu popup in UIA element and verifies Search box exists.
-            let sm_root = unsafe { uia.ElementFromHandle(start_menu_hwnd) }
-                .expect("ElementFromHandle StartMenu");
-            let sm_children = direct_children_info(&uia, &sm_root);
-            assert!(
-                sm_children
-                    .iter()
-                    .any(|(ct, _, _)| *ct == UIA_EditControlTypeId),
-                "Start menu missing accessible Search box; found: {:?}",
-                sm_children
-                    .iter()
-                    .map(|(ct, n, _)| (ct.0, n.as_str()))
-                    .collect::<Vec<_>>()
-            );
-            // SAFETY: Closes Start Menu popup cleanly.
-            let _ = unsafe { PostMessageW(start_menu_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        }
-    }
-
-    child.close_and_wait_exit_zero(tb_hwnd, Duration::from_secs(5));
+    (child, host)
 }
 
 fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
@@ -696,7 +651,6 @@ fn view_and_tools_menus_name_the_next_action() {
     for (index, id, first, next) in [
         (2, 2430, "Show hidden files", "Hide hidden files"),
         (4, 2451, "Switch to Classic", "Switch to Windows 11"),
-        (4, 2452, "Turn on uncluttered", "Turn off uncluttered"),
     ] {
         let before = menu_labels(hwnd, index);
         assert_eq!(
@@ -712,143 +666,6 @@ fn view_and_tools_menus_name_the_next_action() {
         assert!(!after.iter().any(|s| s.starts_with(first)), "{after:?}");
     }
     child.close_and_wait_exit_zero(hwnd, Duration::from_secs(5));
-}
-
-fn start_preview(config: explorer_core::AppConfig) -> (ChildGuard, HWND) {
-    let profile = TempDir::new().unwrap();
-    config
-        .save(&profile.path().join("oxiplorer/config.json"))
-        .unwrap();
-    let process = Command::new(env!("CARGO_BIN_EXE_oxiplorer"))
-        .args(["--shell", "--preview"])
-        .env("APPDATA", profile.path())
-        .spawn()
-        .unwrap();
-    let child = ChildGuard(Some(process), profile);
-    let hwnd = find_window_for_pid(
-        child.id(),
-        "OxiPlorerPreview_TrayWnd",
-        Duration::from_secs(10),
-    );
-    (child, hwnd)
-}
-
-#[test]
-fn preview_keyboard_skips_every_hidden_taskbar_control() {
-    use explorer_core::{AppConfig, TaskbarElements};
-    let _lock = UIA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _com = ComGuard::init();
-    let uia = create_uia();
-    let (mut child, hwnd) = start_preview(AppConfig {
-        taskbar_elements: TaskbarElements {
-            show_run_button: false,
-            show_pinned_apps: false,
-            show_running_windows: false,
-            show_system_tray: false,
-            show_volume: false,
-            show_network: false,
-            show_battery: false,
-            show_keyboard: false,
-            show_clock: true,
-            show_desktop_button: false,
-        },
-        ..Default::default()
-    });
-    let start = control_hwnd(&child_control(&uia, hwnd, "Start"));
-    let root = unsafe { uia.ElementFromHandle(hwnd) }.unwrap();
-    let controls = direct_children_info(&uia, &root);
-    let clock = control_hwnd(
-        &controls
-            .iter()
-            .find(|(_, n, _)| n.starts_with("Clock "))
-            .unwrap()
-            .2,
-    );
-    wait_until("preview focus on Start", || focused_control(hwnd) == start);
-    press(start, VK_RIGHT);
-    press(start, VK_TAB);
-    wait_until("Tab skips hidden windows and reaches Clock", || {
-        focused_control(hwnd) == clock
-    });
-    press(clock, VK_TAB);
-    wait_until("Tab skips hidden Show desktop and reaches Start", || {
-        focused_control(hwnd) == start
-    });
-    child.close_and_wait_exit_zero(hwnd, Duration::from_secs(5));
-}
-
-#[test]
-fn standalone_settings_update_the_running_preview_in_both_directions() {
-    let _lock = UIA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _com = ComGuard::init();
-    let uia = create_uia();
-    let (mut preview, tb) = start_preview(Default::default());
-    let run = control_hwnd(&child_control(&uia, tb, "Run dialog"));
-    let tmp = TempDir::new().unwrap();
-    let process = Command::new(env!("CARGO_BIN_EXE_oxiplorer"))
-        .arg("--new-window")
-        .arg(tmp.path())
-        .env("APPDATA", preview.1.path())
-        .spawn()
-        .unwrap();
-    let mut explorer = ChildGuard(Some(process), tmp);
-    let hwnd = find_window_for_pid(
-        explorer.id(),
-        "OxiPlorerMainWindow",
-        Duration::from_secs(10),
-    );
-    assert!(unsafe { IsWindowVisible(run) }.as_bool());
-    assert!(menu_labels(hwnd, 4)
-        .iter()
-        .any(|s| s.starts_with("Close taskbar preview")));
-    send_command(hwnd, 2452);
-    wait_until("running preview switches to uncluttered mode", || {
-        !unsafe { IsWindowVisible(run) }.as_bool()
-    });
-    send_command(hwnd, 2452);
-    wait_until("running preview switches back to standard", || {
-        unsafe { IsWindowVisible(run) }.as_bool()
-    });
-    explorer.close_and_wait_exit_zero(hwnd, Duration::from_secs(5));
-    preview.close_and_wait_exit_zero(tb, Duration::from_secs(5));
-}
-
-fn activate_preview_hotkey(hwnd: HWND, id: usize) {
-    // SAFETY: Only our own shell preview receives this simulated accelerator.
-    unsafe { PostMessageW(hwnd, WM_HOTKEY, WPARAM(id), LPARAM(0)) }.unwrap();
-}
-
-#[test]
-fn run_cancel_uses_enter_on_the_focused_button_and_restores_focus() {
-    let _lock = UIA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _com = ComGuard::init();
-    let uia = create_uia();
-    let (mut preview, taskbar) = start_preview(Default::default());
-    activate_preview_hotkey(taskbar, 102);
-    let run = control_hwnd(&child_control(&uia, taskbar, "Run dialog"));
-    let start = control_hwnd(&child_control(&uia, taskbar, "Start"));
-    wait_until("preview ready", || focused_control(taskbar) == start);
-    press(start, VK_RIGHT);
-    wait_until("Run button focus", || focused_control(taskbar) == run);
-    press(run, VK_RETURN);
-    let dlg = find_window_for_pid(preview.id(), "OxiPlorerRunDialog", Duration::from_secs(5));
-    let cancel = control_hwnd(&child_control(&uia, dlg, "Cancel"));
-    let first = focused_control(dlg);
-    press(first, VK_TAB);
-    wait_until("Run as admin checkbox focus", || {
-        focused_control(dlg) != first
-    });
-    let check = focused_control(dlg);
-    press(check, VK_TAB);
-    wait_until("OK button focus", || focused_control(dlg) != check);
-    press(focused_control(dlg), VK_TAB);
-    wait_until("Cancel button focus", || focused_control(dlg) == cancel);
-    press(cancel, VK_RETURN);
-    wait_until("Cancel closes Run without launching anything", || {
-        !unsafe { IsWindow(dlg) }.as_bool()
-    });
-    wait_until("focus back on Run", || focused_control(taskbar) == run);
-    preview.close_and_wait_exit_zero(taskbar, Duration::from_secs(5));
 }
 
 #[test]
@@ -921,17 +738,51 @@ fn window_text(hwnd: HWND) -> String {
 }
 
 #[test]
-fn preview_run_opens_a_folder_with_spaces_inside_oxiplorer() {
+fn classic_start_menu_run_dialog_cancel_and_open_folder_with_spaces() {
+    use explorer_core::{AppConfig, StartMenuStyle};
+    use windows::Win32::UI::WindowsAndMessaging::BM_CLICK;
+
     let _lock = UIA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _com = ComGuard::init();
     let uia = create_uia();
-    let (mut child, tb) = start_preview(Default::default());
+    let (mut child, host) = start_companion(AppConfig {
+        start_menu_style: StartMenuStyle::ClassicWin7,
+        intercept_win_key: false,
+        ..AppConfig::default()
+    });
+
+    // Open Classic Start Menu -> Run... -> Tab to Cancel -> Enter cancels cleanly.
+    unsafe { PostMessageW(host, WM_HOTKEY, WPARAM(201), LPARAM(0)) }.unwrap();
+    let sm = find_window_for_pid(child.id(), "OxiPlorerStartMenu", Duration::from_secs(5));
+    let run_btn = control_hwnd(&child_control(&uia, sm, "Run..."));
+    unsafe { PostMessageW(run_btn, BM_CLICK, WPARAM(0), LPARAM(0)) }.unwrap();
+    let dlg = find_window_for_pid(child.id(), "OxiPlorerRunDialog", Duration::from_secs(5));
+    let cancel = control_hwnd(&child_control(&uia, dlg, "Cancel"));
+    let first = focused_control(dlg);
+    press(first, VK_TAB);
+    wait_until("Run as admin checkbox focus", || {
+        focused_control(dlg) != first
+    });
+    let check = focused_control(dlg);
+    press(check, VK_TAB);
+    wait_until("OK button focus", || focused_control(dlg) != check);
+    press(focused_control(dlg), VK_TAB);
+    wait_until("Cancel button focus", || focused_control(dlg) == cancel);
+    press(cancel, VK_RETURN);
+    wait_until("Cancel closes Run without launching anything", || {
+        !unsafe { IsWindow(dlg) }.as_bool()
+    });
+
+    // Open Run... again and launch a folder with spaces and Unicode inside OxiPlorer.
     let folder = child.1.path().join("नया folder");
     fs::create_dir(&folder).unwrap();
     fs::write(folder.join("sample.txt"), b"sample").unwrap();
-    activate_preview_hotkey(tb, 103);
-    let dlg = find_window_for_pid(child.id(), "OxiPlorerRunDialog", Duration::from_secs(5));
-    let combo = control_hwnd(&child_control(&uia, dlg, "Open command"));
+    unsafe { PostMessageW(host, WM_HOTKEY, WPARAM(201), LPARAM(0)) }.unwrap();
+    let sm2 = find_window_for_pid(child.id(), "OxiPlorerStartMenu", Duration::from_secs(5));
+    let run_btn2 = control_hwnd(&child_control(&uia, sm2, "Run..."));
+    unsafe { PostMessageW(run_btn2, BM_CLICK, WPARAM(0), LPARAM(0)) }.unwrap();
+    let dlg2 = find_window_for_pid(child.id(), "OxiPlorerRunDialog", Duration::from_secs(5));
+    let combo = control_hwnd(&child_control(&uia, dlg2, "Open command"));
     set_text(combo, folder.to_str().unwrap());
     press(combo, VK_RETURN);
     let hwnd = find_window_for_pid(child.id(), "OxiPlorerMainWindow", Duration::from_secs(5));
@@ -941,7 +792,7 @@ fn preview_run_opens_a_folder_with_spaces_inside_oxiplorer() {
     let list = child_control(&uia, hwnd, "File list");
     let _grid = wait_grid_row_count(&list, 1, Duration::from_secs(5));
     assert_eq!(control_hwnd(&list), focused_control(hwnd));
-    child.close_and_wait_exit_zero(tb, Duration::from_secs(5));
+    child.close_and_wait_exit_zero(host, Duration::from_secs(5));
 }
 
 #[test]
@@ -1339,7 +1190,7 @@ fn enter_on_settings_checkbox_commits_dialog_without_toggling_it() {
 }
 
 #[test]
-fn start_menu_populates_switches_to_classic_win7_and_restores_focus() {
+fn start_menu_populates_switches_to_classic_win7_and_persists() {
     use explorer_core::{AppConfig, StartMenuStyle};
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_UP;
     use windows::Win32::UI::WindowsAndMessaging::{BM_CLICK, LB_GETCOUNT};
@@ -1348,17 +1199,14 @@ fn start_menu_populates_switches_to_classic_win7_and_restores_focus() {
     let _com = ComGuard::init();
     let uia = create_uia();
 
-    let (mut child, tb_hwnd) = start_preview(AppConfig {
+    let (mut child, host) = start_companion(AppConfig {
         start_menu_style: StartMenuStyle::Win11,
+        intercept_win_key: false,
         ..AppConfig::default()
     });
-    let start_btn = control_hwnd(&child_control(&uia, tb_hwnd, "Start"));
-    wait_until("Start button focused on preview launch", || {
-        focused_control(tb_hwnd) == start_btn
-    });
 
-    // Open Start Menu via keyboard Enter on Start button.
-    press(start_btn, VK_RETURN);
+    // Open Start Menu via companion hotkey (Alt+Shift+S -> WM_HOTKEY 201).
+    unsafe { PostMessageW(host, WM_HOTKEY, WPARAM(201), LPARAM(0)) }.unwrap();
     let sm = find_window_for_pid(child.id(), "OxiPlorerStartMenu", Duration::from_secs(5));
     let search = control_hwnd(&child_control(&uia, sm, "Search apps"));
     let app_list = control_hwnd(&child_control(&uia, sm, "App list"));
@@ -1417,18 +1265,17 @@ fn start_menu_populates_switches_to_classic_win7_and_restores_focus() {
             .is_ok_and(|json| json.contains("\"start_menu_style\": \"ClassicWin7\""))
     });
 
-    // Escape closes Classic Win 7 Start Menu and restores focus to Start (preserved across switch).
     let classic_search = control_hwnd(&child_control(&uia, classic, "Search apps"));
     wait_until("Classic Search apps focused", || {
         focused_control(classic) == classic_search
     });
     press(classic_search, VK_ESCAPE);
-    wait_until("Classic Start Menu closed and Start refocused", || {
-        !unsafe { IsWindow(classic) }.as_bool() && focused_control(tb_hwnd) == start_btn
+    wait_until("Classic Start Menu closed on Escape", || {
+        !unsafe { IsWindow(classic) }.as_bool()
     });
 
-    // Reopen via preview hotkey (Alt+Shift+S -> WM_HOTKEY 101), verify Classic persists, switch back.
-    unsafe { PostMessageW(tb_hwnd, WM_HOTKEY, WPARAM(101), LPARAM(0)) }.unwrap();
+    // Reopen immediately via hotkey (verifies Escape never blocks immediate reopen), switch back.
+    unsafe { PostMessageW(host, WM_HOTKEY, WPARAM(201), LPARAM(0)) }.unwrap();
     let classic_reopened =
         find_window_for_pid(child.id(), "OxiPlorerStartMenu", Duration::from_secs(5));
     let to_win11 = control_hwnd(&child_control(
@@ -1451,9 +1298,9 @@ fn start_menu_populates_switches_to_classic_win7_and_restores_focus() {
         focused_control(win11_again) == win11_search
     });
     press(win11_search, VK_ESCAPE);
-    wait_until("Win11 Start Menu closed and Start refocused", || {
-        !unsafe { IsWindow(win11_again) }.as_bool() && focused_control(tb_hwnd) == start_btn
+    wait_until("Win11 Start Menu closed on Escape", || {
+        !unsafe { IsWindow(win11_again) }.as_bool()
     });
 
-    child.close_and_wait_exit_zero(tb_hwnd, Duration::from_secs(5));
+    child.close_and_wait_exit_zero(host, Duration::from_secs(5));
 }

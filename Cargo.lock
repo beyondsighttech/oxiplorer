@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "explorer-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "explorer-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "explorer-win32"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crossbeam-channel",
  "explorer-core",

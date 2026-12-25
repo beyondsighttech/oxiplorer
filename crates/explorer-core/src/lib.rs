@@ -29,9 +29,7 @@ pub use archive::{
     CompressionLevel,
 };
 pub use cli::{is_virtual_clsid, parse_cli_args, CliCommand};
-pub use config::{
-    AppConfig, AppTarget, PinnedApp, StartMenuStyle, TaskbarElements, TaskbarStyle, ViewMode,
-};
+pub use config::{AppConfig, AppTarget, PinnedApp, StartMenuStyle, ViewMode};
 pub use filter::{FilterQuery, SizePredicate};
 pub use format::{format_attrs_utf16, format_filetime_utf16, format_size_utf16, format_type_utf16};
 pub use fs_enum::{
@@ -51,11 +49,7 @@ pub use remote::{
 };
 pub use search::{spawn_recursive_search, SearchEvent, SearchHit};
 pub use selection::{SelectedIndices, SelectionSet};
-pub use shell_model::{
-    decode_shell_tray_data, is_startup_approved, AppBarEdge, AppBarManager, AppEntry, AppIndex,
-    ScreenRect, TrayAction, TrayIconKey, TrayIconState, TrayRegistry, NIF_GUID, NIF_ICON,
-    NIF_MESSAGE, NIF_STATE, NIF_TIP,
-};
+pub use shell_model::{AppEntry, AppIndex};
 pub use sort::{compare_entries, natural_cmp, SortColumn, SortDirection, SortSpec};
 pub use updater::{
     check_github_update, compare_release_version, download_update_installer,

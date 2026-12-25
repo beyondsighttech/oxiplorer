@@ -22,8 +22,7 @@ use explorer_core::{
     CompressionLevel, DirectoryView, DirectoryWatcher, EntryStore, EnumEvent, FileOpBackend,
     FilterQuery, GenerationCounter, Location, RecycleItem, ReleaseInfo, RemoteEntry, RemoteUrl,
     SearchEvent, SearchHit, SortColumn, SortDirection, SortSpec, StartMenuStyle, TabManager,
-    TaskbarStyle, UndoRecord, UndoStack, UpdateStatus, VaultMode, ViewMode, WatchEvent,
-    FILE_ATTRIBUTE_DIRECTORY,
+    UndoRecord, UndoStack, UpdateStatus, VaultMode, ViewMode, WatchEvent, FILE_ATTRIBUTE_DIRECTORY,
 };
 use explorer_win32::clipboard::{
     clipboard_copy_files, clipboard_copy_text, clipboard_read_files, DropEffect,
@@ -85,8 +84,8 @@ use crate::dialogs::{
     confirm_destructive_action, pick_file_dialog, pick_folder_dialog, show_compress_dialog,
     show_extract_dialog, show_password_prompt_dialog, show_remote_connect_dialog,
 };
-use crate::settings_dialog::{show_settings_dialog, start_style_action, taskbar_style_action};
-use crate::shell_session::ShellSession;
+use crate::settings_dialog::{show_settings_dialog, start_style_action};
+use crate::start_companion::StartCompanion;
 use crate::tab_bar::{TabBar, ID_BTN_CLOSE_TAB, ID_BTN_NEW_TAB, ID_TAB_CONTROL};
 
 pub const EXPLORER_WINDOW_CLASS: &str = "OxiPlorerMainWindow";
@@ -137,11 +136,10 @@ const ID_MENU_FOCUS_SEARCH: usize = 2445;
 const ID_MENU_PIN_FOLDER: usize = 2446;
 const ID_MENU_MAP_DRIVE: usize = 2450;
 const ID_MENU_TOGGLE_START_STYLE: usize = 2451;
-const ID_MENU_TOGGLE_UNCLUTTERED: usize = 2452;
 const ID_MENU_CONNECT_REMOTE: usize = 2455;
 const ID_MENU_SETTINGS: usize = 2456;
 const ID_MENU_UPLOAD_REMOTE: usize = 2457;
-const ID_MENU_PREVIEW: usize = 2458;
+const ID_MENU_START_COMPANION: usize = 2458;
 const ID_MENU_FIND_COMMAND: usize = 2459;
 const ID_MENU_HELP_SHORTCUTS: usize = 2460;
 const ID_MENU_HELP_CHECK_UPDATE: usize = 2461;
@@ -2364,19 +2362,11 @@ impl ExplorerWindow {
                 enable(ID_BTN_UP, tab.location.parent().is_some());
             }
             4 => {
-                relabel(ID_MENU_PREVIEW, ShellSession::preview_action());
-                enable(
-                    ID_MENU_PREVIEW,
-                    QUIT_ON_LAST_CLOSE.with(|q| *q.borrow())
-                        || ShellSession::preview_window().is_some(),
-                );
+                relabel(ID_MENU_START_COMPANION, StartCompanion::action_label());
+                enable(ID_MENU_START_COMPANION, true);
                 relabel(
                     ID_MENU_TOGGLE_START_STYLE,
                     start_style_action(cfg.start_menu_style),
-                );
-                relabel(
-                    ID_MENU_TOGGLE_UNCLUTTERED,
-                    taskbar_style_action(cfg.taskbar_style),
                 );
                 enable(
                     ID_MENU_UPLOAD_REMOTE,
@@ -2557,9 +2547,9 @@ impl ExplorerWindow {
                 self.pending_action = Some(DeferredExplorerAction::SettingsDialog);
             }
             ID_MENU_FIND_COMMAND => self.pending_action = Some(DeferredExplorerAction::FindCommand),
-            ID_MENU_PREVIEW => match ShellSession::toggle_preview() {
+            ID_MENU_START_COMPANION => match StartCompanion::toggle_running() {
                 Ok(message) => self.feedback(message),
-                Err(err) => self.feedback(&format!("Taskbar preview failed. {err}")),
+                Err(err) => self.feedback(&format!("Start Menu companion failed. {err}")),
             },
             ID_MENU_TOGGLE_START_STYLE => {
                 let mut updated = self.config.borrow().clone();
@@ -2577,25 +2567,6 @@ impl ExplorerWindow {
                     match next {
                         StartMenuStyle::Win11 => "Start menu style set to Windows 11",
                         StartMenuStyle::ClassicWin7 => "Start menu style set to Classic Windows 7",
-                    },
-                );
-            }
-            ID_MENU_TOGGLE_UNCLUTTERED => {
-                let mut updated = self.config.borrow().clone();
-                updated.taskbar_style = match updated.taskbar_style {
-                    TaskbarStyle::Standard => TaskbarStyle::Uncluttered,
-                    TaskbarStyle::Uncluttered => TaskbarStyle::Standard,
-                };
-                if !crate::preferences::save(self.hwnd, &updated) {
-                    return;
-                }
-                let next = updated.taskbar_style;
-                *self.config.borrow_mut() = updated;
-                UiaAnnouncer::announce(
-                    self.hwnd,
-                    match next {
-                        TaskbarStyle::Uncluttered => "Uncluttered taskbar enabled",
-                        TaskbarStyle::Standard => "Standard taskbar enabled",
                     },
                 );
             }
@@ -3261,8 +3232,9 @@ fn run_deferred_explorer_action(state_rc: &Rc<RefCell<ExplorerWindow>>) {
                  - Ctrl+C / X / V / A / Z / Y: Copy, Cut, Paste, Select all, Undo, Redo\r\n\
                  - Delete / Shift+Delete: Recycle / Permanent delete | Alt+Enter: Properties\r\n\
                  - Ctrl+H: Toggle hidden files | Ctrl+Shift+N: New folder\r\n\r\n\
-                 Shell Preview (--shell --preview):\r\n\
-                 - Press Tab/Arrow keys on the Preview Taskbar, or Alt+Shift+S for Start menu",
+                 Start Menu Companion (--start-menu):\r\n\
+                 - Win (optional) or Alt+Shift+S: Open / close OxiPlorer Start Menu\r\n\
+                 - Alt+Shift+Q: Exit Start Menu companion (keeps Windows Taskbar, Alt+Tab & Win+B native)",
             );
             // SAFETY: Shows modal shortcut reference dialog with no `RefCell` borrow held.
             unsafe {
@@ -3283,9 +3255,9 @@ fn run_deferred_explorer_action(state_rc: &Rc<RefCell<ExplorerWindow>>) {
             let title = to_wide("About OxiPlorer");
             let body = to_wide(&format!(
                 "OxiPlorer v{ver}\r\n\
-                 Fast, screen-reader-first native Rust Windows File Explorer & Shell.\r\n\r\n\
+                 Fast, screen-reader-first native Rust Windows File Explorer & Classic Start Menu.\r\n\r\n\
                  - 1,000,000+ file virtual ListView (zero UI freeze)\r\n\
-                 - Win 11 + Classic Win 7 Start Menu & customizable Taskbar\r\n\
+                 - Win 11 + Classic Win 7 Start Menu companion (Taskbar & Alt+Tab stay native)\r\n\
                  - Built-in multi-format archives (.zip, .7z, .rar, .iso, .tar.*)\r\n\
                  - Async FTP / FTPS / SFTP / WebDAV browsing\r\n\r\n\
                  Updates repository: https://github.com/{repo}\r\n\
@@ -3508,18 +3480,11 @@ fn create_explorer_menu_bar(cfg: &AppConfig) -> Option<HMENU> {
                 (ID_MENU_MAP_DRIVE, "&Map Network Drive..."),
                 (ID_CMD_RECYCLE_RESTORE, "&Restore Recycled Item"),
                 (0, ""),
-                (
-                    ID_MENU_SETTINGS,
-                    "OxiPlorer &Settings (Taskbar / Desktop / Preferences)...",
-                ),
-                (ID_MENU_PREVIEW, ShellSession::preview_action()),
+                (ID_MENU_SETTINGS, "OxiPlorer &Settings..."),
+                (ID_MENU_START_COMPANION, StartCompanion::action_label()),
                 (
                     ID_MENU_TOGGLE_START_STYLE,
                     start_style_action(cfg.start_menu_style),
-                ),
-                (
-                    ID_MENU_TOGGLE_UNCLUTTERED,
-                    taskbar_style_action(cfg.taskbar_style),
                 ),
             ],
         ),
