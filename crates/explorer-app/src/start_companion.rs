@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::explorer_window::{
-    handle_explorer_message_shortcut, set_quit_on_last_close, ExplorerWindow,
+    confirm_closing_all, handle_explorer_message_shortcut, set_quit_on_last_close, ExplorerWindow,
 };
 use crate::run_dialog::{handle_run_dialog_key, RunDialog};
 use crate::start_menu::{handle_start_menu_key, StartMenuWindow};
@@ -207,8 +207,7 @@ impl StartCompanion {
                 match msg.wParam.0 as i32 {
                     HK_TOGGLE_START => toggle_start_cb(),
                     HK_EXIT_COMPANION => {
-                        // SAFETY: Cleanly tears down companion and unhooks keyboard hook on Drop.
-                        let _ = unsafe { DestroyWindow(host_hwnd) };
+                        let _ = unsafe { PostMessageW(host_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
                     }
                     _ => {}
                 }
@@ -289,6 +288,9 @@ unsafe extern "system" fn host_wnd_proc(
             return LRESULT(0);
         }
         if msg == WM_CLOSE {
+            if !confirm_closing_all(hwnd) {
+                return LRESULT(0);
+            }
             // SAFETY: Destroys hidden host window, exiting cleanly.
             let _ = unsafe { DestroyWindow(hwnd) };
             return LRESULT(0);

@@ -10,19 +10,28 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE,
     INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
+use windows::Win32::Security::{
+    GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
+    SECURITY_SQOS_PRESENT,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
+    WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
+    CreateEventW, GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
+    ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+
+use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 use crate::window::to_wide;
 use crate::{Win32Error, Win32Result};
@@ -43,7 +52,7 @@ pub enum IpcMessage {
     },
 }
 
-/// Computes the per-user named pipe path (`\\.\pipe\rexplorer-<user>[-preview]`).
+/// Computes the per-user named pipe path (`\\.\pipe\oxiplorer-<user>-<session>[-preview]`).
 #[must_use]
 pub fn pipe_name_for_current_user(preview: bool) -> String {
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_string());
@@ -51,11 +60,10 @@ pub fn pipe_name_for_current_user(preview: bool) -> String {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    if preview {
-        format!(r"\\.\pipe\oxiplorer-{sanitized}-preview")
-    } else {
-        format!(r"\\.\pipe\oxiplorer-{sanitized}")
-    }
+    let mut session = 0;
+    let _ = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) };
+    let suffix = if preview { "-preview" } else { "" };
+    format!(r"\\.\pipe\oxiplorer-{sanitized}-{session}{suffix}")
 }
 
 /// Attempts to send `msg` to an already-running `rexplorer` instance.
@@ -82,12 +90,16 @@ pub fn try_send_to_existing(pipe_name: &str, msg: &IpcMessage) -> bool {
             FILE_SHARE_NONE,
             None,
             OPEN_EXISTING,
-            FILE_FLAGS_AND_ATTRIBUTES(0),
+            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
             HANDLE::default(),
         )
     }) else {
         return false;
     };
+    if !prepare_server(handle) {
+        let _ = unsafe { CloseHandle(handle) };
+        return false;
+    }
 
     let len_bytes = (payload.len() as u32).to_le_bytes();
     let ok = write_all_handle(handle, &len_bytes) && write_all_handle(handle, &payload);
@@ -98,6 +110,51 @@ pub fn try_send_to_existing(pipe_name: &str, msg: &IpcMessage) -> bool {
     // SAFETY: `handle` is owned by this function and closed exactly once.
     let _ = unsafe { CloseHandle(handle) };
     ok
+}
+
+fn prepare_server(pipe: HANDLE) -> bool {
+    let mut process_id = 0;
+    if unsafe { GetNamedPipeServerProcessId(pipe, &mut process_id) }.is_err() {
+        return false;
+    }
+    let own_user = unsafe { GetCurrentProcess() };
+    let Ok(process) =
+        (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) })
+    else {
+        return false;
+    };
+    let trusted = match (read_user_sid(own_user), read_user_sid(process)) {
+        (Some(own), Some(server)) => own == server,
+        _ => false,
+    };
+    unsafe {
+        let _ = CloseHandle(process);
+        if trusted {
+            let _ = AllowSetForegroundWindow(process_id);
+        }
+    }
+    trusted
+}
+
+fn read_user_sid(process: HANDLE) -> Option<Vec<u8>> {
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.ok()?;
+    let mut buffer = [0u64; 32];
+    let mut written = 0;
+    let sid = unsafe {
+        let read = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buffer.as_mut_ptr().cast()),
+            std::mem::size_of_val(&buffer) as u32,
+            &mut written,
+        );
+        let _ = CloseHandle(token);
+        read.ok()?;
+        let sid = (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        std::slice::from_raw_parts(sid.0.cast::<u8>(), GetLengthSid(sid) as usize).to_vec()
+    };
+    Some(sid)
 }
 
 /// Running background IPC server handle; signals stop event and joins cleanly on drop.
@@ -144,7 +201,7 @@ pub fn start_ipc_server(
     };
 
     // Create first pipe instance synchronously so immediate clients can connect immediately.
-    let first_pipe = match create_overlapped_pipe(&pipe_name) {
+    let first_pipe = match create_overlapped_pipe(&pipe_name, FILE_FLAG_FIRST_PIPE_INSTANCE) {
         Ok(h) => h,
         Err(e) => {
             // SAFETY: Clean up events on error.
@@ -170,7 +227,7 @@ pub fn start_ipc_server(
 
             loop {
                 if current.0.is_null() || current == INVALID_HANDLE_VALUE {
-                    match create_overlapped_pipe(&pipe_bg) {
+                    match create_overlapped_pipe(&pipe_bg, FILE_FLAGS_AND_ATTRIBUTES(0)) {
                         Ok(h) => current = h,
                         Err(_) => break,
                     }
@@ -224,16 +281,23 @@ pub fn start_ipc_server(
                     }
                 }
 
+                // The next instance must exist before this one closes, or another program could
+                // take over the name in between.
+                let next = create_overlapped_pipe(&pipe_bg, FILE_FLAGS_AND_ATTRIBUTES(0))
+                    .unwrap_or_default();
                 // SAFETY: Disconnect and close this pipe instance before looping.
                 unsafe {
                     let _ = DisconnectNamedPipe(current);
                     let _ = CloseHandle(current);
                 }
-                current = HANDLE::default();
+                current = next;
 
                 // Check stop event without blocking before creating another pipe instance.
                 // SAFETY: `stop_h` is valid until worker exits and `Drop` joins.
                 if unsafe { WaitForMultipleObjects(&[stop_h], false, 0) } == WAIT_OBJECT_0 {
+                    if !current.is_invalid() {
+                        let _ = unsafe { CloseHandle(current) };
+                    }
                     break;
                 }
             }
@@ -257,13 +321,16 @@ pub fn start_ipc_server(
     })
 }
 
-fn create_overlapped_pipe(pipe_name: &str) -> Win32Result<HANDLE> {
+fn create_overlapped_pipe(
+    pipe_name: &str,
+    extra_flags: FILE_FLAGS_AND_ATTRIBUTES,
+) -> Win32Result<HANDLE> {
     let wide = to_wide(pipe_name);
     // SAFETY: `wide` is NUL-terminated UTF-16; creates an overlapped duplex byte-stream pipe.
     let h = unsafe {
         CreateNamedPipeW(
             PCWSTR(wide.as_ptr()),
-            FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_DUPLEX.0 | FILE_FLAG_OVERLAPPED.0),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | extra_flags,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             4096,

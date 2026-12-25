@@ -147,6 +147,21 @@ pub fn enumerate_recycle_bin_dir(sid_dir: &Path) -> Vec<RecycleItem> {
     items
 }
 
+/// Removes the `$I*` file that belongs to `data_path` once the `$R*` data itself is gone.
+pub fn remove_orphaned_metadata(data_path: &Path) {
+    let Some(suffix) = data_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("$R").or_else(|| name.strip_prefix("$r")))
+    else {
+        return;
+    };
+    if matches!(fs::symlink_metadata(data_path), Err(err) if err.kind() == io::ErrorKind::NotFound)
+    {
+        let _ = fs::remove_file(data_path.with_file_name(format!("$I{suffix}")));
+    }
+}
+
 fn read_u64_le(bytes: &[u8], offset: usize) -> CoreResult<u64> {
     let slice = bytes
         .get(offset..offset + 8)

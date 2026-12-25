@@ -2,7 +2,7 @@
 //! with custom `rexplorer` actions and canonical verb interception.
 
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::core::{Interface, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -11,8 +11,8 @@ use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     DefSubclassProc, IContextMenu, IContextMenu2, IContextMenu3, IShellFolder,
     RemoveWindowSubclass, SHBindToParent, SHGetDesktopFolder, SHParseDisplayName,
-    SetWindowSubclass, CMF_EXPLORE, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFOEX,
-    GCS_VERBW, SEE_MASK_UNICODE,
+    SetWindowSubclass, CMF_CANRENAME, CMF_EXPLORE, CMF_NORMAL, CMIC_MASK_PTINVOKE,
+    CMINVOKECOMMANDINFOEX, GCS_VERBW, SEE_MASK_UNICODE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, TrackPopupMenuEx, HMENU, MF_SEPARATOR, MF_STRING,
@@ -49,6 +49,17 @@ pub enum ContextMenuResult {
     InterceptedVerb(String),
     /// A third-party or remaining shell extension command was invoked directly via `IContextMenu`.
     ShellInvoked,
+}
+
+/// What the context menu is opened for.
+#[derive(Debug, Clone, Copy)]
+pub enum ContextMenuTarget<'a> {
+    /// The empty area of a folder.
+    Background(&'a Path),
+    /// One or more filesystem items, not necessarily from the same folder.
+    Items(&'a [PathBuf]),
+    /// Nothing Windows knows about; only the custom actions are shown.
+    Custom,
 }
 
 struct SubclassState {
@@ -91,16 +102,23 @@ unsafe extern "system" fn menu_subclass_proc(
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
-/// Displays the immediate full classic Windows shell context menu (`IContextMenu`) for `items`
-/// inside `folder` (or the folder background when `items` is empty) plus optional `custom_items`.
+/// Displays the immediate full classic Windows shell context menu (`IContextMenu`) for `target`
+/// plus optional `custom_items`.
 pub fn show_classic_context_menu(
     owner: HWND,
-    folder: &Path,
-    items: &[String],
+    target: ContextMenuTarget<'_>,
     screen_pt: POINT,
     custom_items: &[CustomMenuAction],
 ) -> Win32Result<ContextMenuResult> {
-    let cm = bind_context_menu(owner, folder, items).ok();
+    let cm = match target {
+        ContextMenuTarget::Background(folder) => bind_background_menu(owner, folder).ok(),
+        ContextMenuTarget::Items(items) => bind_items_menu(owner, items).ok(),
+        ContextMenuTarget::Custom => None,
+    };
+    let flags = match target {
+        ContextMenuTarget::Items(_) => CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME,
+        _ => CMF_NORMAL | CMF_EXPLORE,
+    };
 
     // SAFETY: Creates a temporary Win32 popup menu destroyed before returning.
     let hmenu = unsafe { CreatePopupMenu() }?;
@@ -116,9 +134,7 @@ pub fn show_classic_context_menu(
     let mut has_shell_items = false;
     if let Some(ref icm) = cm {
         // SAFETY: Populates `hmenu` with full classic shell context menu items (`1..=0x7FFF`).
-        if unsafe { icm.QueryContextMenu(hmenu, 0, CMD_FIRST, CMD_LAST, CMF_NORMAL | CMF_EXPLORE) }
-            .is_ok()
-        {
+        if unsafe { icm.QueryContextMenu(hmenu, 0, CMD_FIRST, CMD_LAST, flags) }.is_ok() {
             has_shell_items = true;
         }
     }
@@ -237,36 +253,38 @@ fn query_verb(cm: &IContextMenu, offset: usize) -> Option<String> {
     None
 }
 
-fn bind_context_menu(owner: HWND, folder: &Path, items: &[String]) -> Win32Result<IContextMenu> {
-    if items.is_empty() {
-        let wide = os_to_wide(folder.as_os_str());
-        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-        // SAFETY: Parses `folder` into an owned absolute PIDL freed below.
-        unsafe { SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None) }?;
-        struct PidlGuard(*mut ITEMIDLIST);
-        impl Drop for PidlGuard {
-            fn drop(&mut self) {
-                if !self.0.is_null() {
-                    // SAFETY: Frees PIDL allocated by `SHParseDisplayName`.
-                    unsafe { CoTaskMemFree(Some(self.0.cast::<c_void>())) };
-                }
+fn bind_background_menu(owner: HWND, folder: &Path) -> Win32Result<IContextMenu> {
+    let wide = os_to_wide(folder.as_os_str());
+    let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+    // SAFETY: Parses `folder` into an owned absolute PIDL freed below.
+    unsafe { SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None) }?;
+    struct PidlGuard(*mut ITEMIDLIST);
+    impl Drop for PidlGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Frees PIDL allocated by `SHParseDisplayName`.
+                unsafe { CoTaskMemFree(Some(self.0.cast::<c_void>())) };
             }
         }
-        let _guard = PidlGuard(pidl);
-        // SAFETY: Binds desktop folder to target folder to obtain background `IContextMenu`.
-        let desktop: IShellFolder = unsafe { SHGetDesktopFolder() }?;
-        let target: IShellFolder = unsafe { desktop.BindToObject(pidl, None) }?;
-        let cm: IContextMenu = unsafe { target.CreateViewObject(owner) }?;
-        return Ok(cm);
     }
+    let _guard = PidlGuard(pidl);
+    // SAFETY: Binds desktop folder to target folder to obtain background `IContextMenu`.
+    let desktop: IShellFolder = unsafe { SHGetDesktopFolder() }?;
+    let target: IShellFolder = unsafe { desktop.BindToObject(pidl, None) }?;
+    let cm: IContextMenu = unsafe { target.CreateViewObject(owner) }?;
+    Ok(cm)
+}
 
+fn bind_items_menu(owner: HWND, items: &[PathBuf]) -> Win32Result<IContextMenu> {
+    let same_folder = items
+        .windows(2)
+        .all(|pair| pair[0].parent() == pair[1].parent());
     // Bind parent folder + child relative PIDLs for 1..N selected items.
     let mut owned_pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(items.len());
     let mut child_ptrs: Vec<*const ITEMIDLIST> = Vec::with_capacity(items.len());
     let mut parent_folder: Option<IShellFolder> = None;
 
-    for name in items {
-        let full = folder.join(name);
+    for full in items {
         let wide = os_to_wide(full.as_os_str());
         let mut abs_pidl: *mut ITEMIDLIST = std::ptr::null_mut();
         // SAFETY: Parses each selected item into an owned absolute PIDL freed below.
@@ -290,7 +308,16 @@ fn bind_context_menu(owner: HWND, folder: &Path, items: &[String]) -> Win32Resul
         }
     }
 
-    let result = if let (Some(pf), false) = (parent_folder, child_ptrs.is_empty()) {
+    let result = if !same_folder && !owned_pidls.is_empty() {
+        let absolute: Vec<*const ITEMIDLIST> =
+            owned_pidls.iter().map(|pidl| pidl.cast_const()).collect();
+        unsafe {
+            SHGetDesktopFolder().and_then(|desktop| {
+                desktop.GetUIObjectOf::<_, IContextMenu>(owner, &absolute, None)
+            })
+        }
+        .map_err(crate::Win32Error::Windows)
+    } else if let (Some(pf), false) = (parent_folder, child_ptrs.is_empty()) {
         // SAFETY: All `child_ptrs` remain valid while `owned_pidls` stay allocated.
         unsafe { pf.GetUIObjectOf::<_, IContextMenu>(owner, &child_ptrs, None) }
             .map_err(crate::Win32Error::Windows)
@@ -306,4 +333,45 @@ fn bind_context_menu(owner: HWND, folder: &Path, items: &[String]) -> Win32Resul
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::window::ComStaGuard;
+    use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuItemID};
+
+    fn listed_verbs(items: &[PathBuf]) -> Vec<String> {
+        let menu = bind_items_menu(HWND::default(), items).unwrap();
+        unsafe {
+            let popup = CreatePopupMenu().unwrap();
+            menu.QueryContextMenu(popup, 0, CMD_FIRST, CMD_LAST, CMF_NORMAL | CMF_CANRENAME)
+                .unwrap();
+            let verbs = (0..GetMenuItemCount(popup))
+                .map(|index| GetMenuItemID(popup, index))
+                .filter(|id| (CMD_FIRST..=CMD_LAST).contains(id))
+                .filter_map(|id| query_verb(&menu, (id - CMD_FIRST) as usize))
+                .collect();
+            let _ = DestroyMenu(popup);
+            verbs
+        }
+    }
+
+    #[test]
+    fn menus_offer_the_standard_verbs_for_one_folder_and_for_mixed_folders() {
+        let _com = ComStaGuard::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let first = dir.path().join("a.txt");
+        let second = nested.join("b.txt");
+        std::fs::write(&first, b"a").unwrap();
+        std::fs::write(&second, b"b").unwrap();
+        for items in [vec![first.clone()], vec![first, second]] {
+            let verbs = listed_verbs(&items);
+            for verb in ["cut", "copy", "delete", "properties", "rename"] {
+                assert!(verbs.iter().any(|v| v == verb), "{verb} missing: {verbs:?}");
+            }
+        }
+    }
 }

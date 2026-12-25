@@ -7,6 +7,8 @@ pub mod config;
 pub mod filter;
 pub mod format;
 pub mod fs_enum;
+mod libarchive;
+pub mod local_time;
 pub mod model;
 pub mod nav;
 pub mod ops;
@@ -41,10 +43,13 @@ pub use model::{
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
 };
 pub use nav::{Location, TabManager, TabState};
-pub use ops::{FileOpBackend, FileOpError, FileOpOutcome, StdFsOpBackend, UndoRecord, UndoStack};
+pub use ops::{
+    FileOpBackend, FileOpError, FileOpOutcome, Reverted, StdFsOpBackend, Transfer, UndoRecord,
+    UndoStack,
+};
 pub use recycle::{enumerate_recycle_bin_dir, parse_recycle_i_file, RecycleItem};
 pub use remote::{
-    download_remote_file, list_remote_directory, parse_ftp_list, parse_remote_url,
+    download_remote_file, list_remote_directory, local_file_name, parse_ftp_list, parse_remote_url,
     parse_webdav_propfind_xml, upload_remote_file, RemoteEntry, RemoteProtocol, RemoteUrl,
 };
 pub use search::{spawn_recursive_search, SearchEvent, SearchHit};

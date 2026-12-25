@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GlobalFree, BOOL, HANDLE, HGLOBAL, HWND, POINT};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GHND};
 use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_MOVE};
@@ -181,6 +181,21 @@ pub fn clipboard_read_files(owner: HWND) -> Win32Result<Option<(Vec<PathBuf>, Dr
     }
 
     Ok(Some((paths, effect)))
+}
+
+/// Returns a number that changes every time the clipboard content changes.
+#[must_use]
+pub fn clipboard_version() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// Empties the clipboard unless something else was copied since `version` was read.
+pub fn clear_clipboard_if_unchanged(owner: HWND, version: u32) -> Win32Result<()> {
+    let _guard = ClipboardGuard::open(owner)?;
+    if clipboard_version() == version {
+        unsafe { EmptyClipboard() }?;
+    }
+    Ok(())
 }
 
 /// Copies UTF-16 text (`CF_UNICODETEXT`) to the Windows clipboard.

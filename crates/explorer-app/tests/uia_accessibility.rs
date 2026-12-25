@@ -1304,3 +1304,118 @@ fn start_menu_populates_switches_to_classic_win7_and_persists() {
 
     child.close_and_wait_exit_zero(host, Duration::from_secs(5));
 }
+
+#[test]
+fn outside_changes_keep_the_selection_and_undo_brings_back_every_deleted_file() {
+    use windows::Win32::UI::Controls::{
+        LVM_GETITEMCOUNT, LVM_GETNEXTITEM, LVM_GETSELECTEDCOUNT, LVNI_FOCUSED,
+    };
+    const DELETE: usize = 2207;
+    const UNDO: usize = 2410;
+    const SELECT_ALL: usize = 2413;
+    let _lock = UIA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _com = ComGuard::init();
+    let uia = create_uia();
+    let tmp = TempDir::new().unwrap();
+    let names = ["alpha.txt", "beta.txt", "gamma.txt"];
+    for name in names {
+        fs::write(tmp.path().join(name), name).unwrap();
+    }
+    let (mut child, hwnd, list) = open_folder(&uia, tmp.path(), 3);
+    let ask = |message: u32| unsafe { SendMessageW(list, message, WPARAM(0), LPARAM(0)) }.0;
+    let count = || ask(LVM_GETITEMCOUNT);
+    let selected = || ask(LVM_GETSELECTEDCOUNT);
+    let focused = || {
+        unsafe {
+            SendMessageW(
+                list,
+                LVM_GETNEXTITEM,
+                WPARAM(usize::MAX),
+                LPARAM(LVNI_FOCUSED as isize),
+            )
+        }
+        .0
+    };
+
+    send_command(hwnd, SELECT_ALL);
+    wait_until("three selected files", || selected() == 3);
+    fs::write(tmp.path().join("aaa.txt"), b"new").unwrap();
+    wait_until("the new file in the list", || count() == 4);
+    wait_until("the old selection and focus", || {
+        selected() == 3 && focused() == 1
+    });
+
+    send_command(hwnd, DELETE);
+    wait_until("the deleted files to leave the list", || count() == 1);
+    assert!(names.iter().all(|name| !tmp.path().join(name).exists()));
+    wait_until("focus without selection", || {
+        selected() == 0 && focused() == 0
+    });
+    send_command(hwnd, DELETE);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(tmp.path().join("aaa.txt").exists());
+
+    send_command(hwnd, UNDO);
+    wait_until("one undo restoring everything", || count() == 4);
+    for name in names {
+        assert_eq!(fs::read_to_string(tmp.path().join(name)).unwrap(), name);
+    }
+    child.close_and_wait_exit_zero(hwnd, Duration::from_secs(5));
+}
+
+#[test]
+fn moving_through_the_tree_opens_a_folder_only_on_enter() {
+    let _lock = UIA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _com = ComGuard::init();
+    let uia = create_uia();
+    let tmp = TempDir::new().unwrap();
+    let (mut child, hwnd, list) = open_folder(&uia, tmp.path(), 0);
+    let tree = control_hwnd(&child_control(&uia, hwnd, "Navigation pane"));
+    let title = window_text(hwnd);
+    let mut previous = list;
+    while previous != tree {
+        press(previous, VK_F6);
+        wait_until("F6 moving the focus", || focused_control(hwnd) != previous);
+        previous = focused_control(hwnd);
+    }
+    press(tree, VK_HOME);
+    press(tree, VK_DOWN);
+    press(tree, VK_HOME);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(window_text(hwnd), title);
+    press(tree, VK_RETURN);
+    wait_until("Enter opening the first node", || {
+        window_text(hwnd).starts_with("Quick Access")
+    });
+    assert_eq!(focused_control(hwnd), tree);
+    child.close_and_wait_exit_zero(hwnd, Duration::from_secs(5));
+}
+
+#[test]
+fn alt_letter_presses_the_matching_dialog_button() {
+    use windows::Win32::UI::WindowsAndMessaging::WM_SYSCHAR;
+    const COMPRESS: usize = 2210;
+    let _lock = UIA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _com = ComGuard::init();
+    let uia = create_uia();
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("alpha.txt"), b"notes").unwrap();
+    let (mut child, hwnd, _list) = open_folder(&uia, tmp.path(), 1);
+    send_command(hwnd, COMPRESS);
+    let dialog = find_window_for_pid(
+        child.id(),
+        "OxiPlorerCompressDialog",
+        Duration::from_secs(5),
+    );
+    wait_until("dialog focus", || {
+        !focused_control(dialog).0.is_null() && focused_control(dialog) != dialog
+    });
+    let start = focused_control(dialog);
+    unsafe { PostMessageW(start, WM_SYSCHAR, WPARAM('f' as usize), LPARAM(0x2000_0001)) }.unwrap();
+    wait_until("Alt+F reaching the format list", || {
+        focused_control(dialog) != start
+    });
+    press(focused_control(dialog), VK_ESCAPE);
+    wait_until("dialog closing", || !unsafe { IsWindow(dialog) }.as_bool());
+    child.close_and_wait_exit_zero(hwnd, Duration::from_secs(5));
+}

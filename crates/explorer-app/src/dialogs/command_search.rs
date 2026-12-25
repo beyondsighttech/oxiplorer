@@ -81,7 +81,7 @@ impl Search {
             .0;
             if id > 0 {
                 self.chosen.set(Some(id as usize));
-                let _ = DestroyWindow(self.hwnd);
+                super::close_dialog(self.hwnd);
             }
         }
     }
@@ -130,7 +130,7 @@ unsafe extern "system" fn search_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     RESULTS if code == LBN_DBLCLK => s.choose(),
                     ID_DLG_OK => s.choose(),
                     ID_DLG_CANCEL => {
-                        let _ = DestroyWindow(hwnd);
+                        super::close_dialog(hwnd);
                     }
                     _ => {}
                 }
@@ -250,7 +250,7 @@ pub fn show_command_search(owner: HWND, commands: Vec<(usize, String)>) -> Optio
     // SAFETY: Cover partial construction failures as well as normal dialog shutdown.
     unsafe {
         if IsWindow(hwnd).as_bool() {
-            let _ = DestroyWindow(hwnd);
+            super::close_dialog(hwnd);
         }
     }
     delete_font(font);

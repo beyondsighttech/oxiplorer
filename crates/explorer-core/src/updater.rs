@@ -288,8 +288,7 @@ pub fn download_update_installer(info: &ReleaseInfo, dest_dir: &Path) -> CoreRes
     }
     std::fs::create_dir_all(dest_dir)?;
     let dest_path = dest_dir.join(name);
-    if dest_path.try_exists()? {
-        verify_installer(&dest_path, check)?;
+    if verify_installer(&dest_path, check).is_ok() {
         return Ok(dest_path);
     }
     let partial = NamedTempFile::new_in(dest_dir)?;
@@ -316,9 +315,7 @@ pub fn download_update_installer(info: &ReleaseInfo, dest_dir: &Path) -> CoreRes
         .into());
     }
     verify_installer(partial.path(), check)?;
-    partial
-        .persist_noclobber(&dest_path)
-        .map_err(|err| err.error)?;
+    partial.persist(&dest_path).map_err(|err| err.error)?;
     Ok(dest_path)
 }
 
@@ -388,8 +385,7 @@ mod tests {
         let cached = tmp.path().join("OxiPlorer-Setup-0.2.0.exe");
         for bytes in [b"ab".as_slice(), b"abd"] {
             std::fs::write(&cached, bytes).unwrap();
-            assert!(download_update_installer(&info, tmp.path()).is_err());
-            assert_eq!(std::fs::read(&cached).unwrap(), bytes);
+            assert!(verify_installer(&cached, info.check.as_ref().unwrap()).is_err());
         }
         std::fs::write(&cached, b"abc").unwrap();
         assert_eq!(

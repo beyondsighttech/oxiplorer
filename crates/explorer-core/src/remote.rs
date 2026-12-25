@@ -81,7 +81,7 @@ impl RemoteUrl {
         let mut s = format!("{}://", self.protocol.scheme());
         if let Some(user) = &self.username {
             if !user.is_empty() {
-                s.push_str(user);
+                s.push_str(&percent_encode_segment(user));
                 s.push('@');
             }
         }
@@ -93,7 +93,7 @@ impl RemoteUrl {
         if !self.remote_path.starts_with('/') {
             s.push('/');
         }
-        s.push_str(&self.remote_path);
+        s.push_str(&self.remote_path.replace('%', "%25"));
         s
     }
 
@@ -220,8 +220,8 @@ pub fn parse_remote_url(input: &str) -> Option<RemoteUrl> {
 
     let (username, password) = match userinfo {
         Some(ui) if !ui.is_empty() => match ui.split_once(':') {
-            Some((u, p)) => (Some(u.to_string()), Some(p.to_string())),
-            None => (Some(ui.to_string()), None),
+            Some((u, p)) => (Some(percent_decode(u)), Some(percent_decode(p))),
+            None => (Some(percent_decode(ui)), None),
         },
         _ => (None, None),
     };
@@ -251,7 +251,7 @@ pub fn parse_remote_url(input: &str) -> Option<RemoteUrl> {
     let remote_path = if path_part.is_empty() {
         "/".to_string()
     } else {
-        path_part.to_string()
+        percent_decode(path_part)
     };
 
     Some(RemoteUrl {
@@ -277,7 +277,7 @@ pub fn parse_ftp_list(text: &str) -> Vec<RemoteEntry> {
         let first = line.as_bytes()[0];
         if matches!(first, b'd' | b'-' | b'l') && line.len() > 10 {
             if let Some(entry) = parse_unix_ls_line(line) {
-                if entry.name != "." && entry.name != ".." {
+                if is_listable_name(&entry.name) {
                     entries.push(entry);
                 }
                 continue;
@@ -285,12 +285,34 @@ pub fn parse_ftp_list(text: &str) -> Vec<RemoteEntry> {
         }
         // Windows/IIS FTP format: `01-10-26  12:30PM       <DIR>          Folder`
         if let Some(entry) = parse_dos_ftp_line(line) {
-            if entry.name != "." && entry.name != ".." {
+            if is_listable_name(&entry.name) {
                 entries.push(entry);
             }
         }
     }
     entries
+}
+
+fn is_listable_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains('/') && !name.contains(char::is_control)
+}
+
+/// Turns a name sent by a server into a single file name that Windows accepts, so a download can
+/// never leave the chosen folder.
+#[must_use]
+pub fn local_file_name(remote_name: &str) -> String {
+    let cleaned: String = remote_name
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    match cleaned.trim_end_matches(['.', ' ']) {
+        "" => "_".to_string(),
+        name => name.to_string(),
+    }
 }
 
 fn parse_unix_ls_line(line: &str) -> Option<RemoteEntry> {
@@ -390,7 +412,7 @@ pub fn parse_webdav_propfind_xml(xml: &str, current_path: &str) -> Vec<RemoteEnt
             .unwrap_or("")
             .trim()
             .to_string();
-        if name.is_empty() {
+        if !is_listable_name(&name) {
             continue;
         }
         let is_dir = block_lower.contains(":collection")
@@ -522,10 +544,27 @@ fn list_webdav_via_curl(url: &RemoteUrl) -> CoreResult<Vec<RemoteEntry>> {
         .arg("PROPFIND")
         .arg("-H")
         .arg("Depth: 1")
+        .arg("-w")
+        .arg("\\n%{http_code} %{redirect_url}")
         .arg("--")
         .arg(url.curl_target_url(true));
     let stdout = run_curl_with_auth(cmd, url, "WebDAV listing")?;
-    Ok(parse_webdav_propfind_xml(&stdout, &url.remote_path))
+    let body = read_multistatus(&stdout)?;
+    Ok(parse_webdav_propfind_xml(body, &url.remote_path))
+}
+
+fn read_multistatus(response: &str) -> io::Result<&str> {
+    let (body, trailer) = response.rsplit_once('\n').unwrap_or(("", response));
+    let (status, redirect) = trailer.split_once(' ').unwrap_or((trailer, ""));
+    match (status, redirect.trim()) {
+        ("207", _) => Ok(body),
+        (_, "") => Err(io::Error::other(format!(
+            "The server did not return a WebDAV folder (HTTP status {status})"
+        ))),
+        (_, target) => Err(io::Error::other(format!(
+            "The server moved this folder. Connect to {target} instead"
+        ))),
+    }
 }
 
 fn list_sftp_via_openssh(url: &RemoteUrl) -> CoreResult<Vec<RemoteEntry>> {
@@ -697,10 +736,7 @@ fn unescape_xml_entities(input: &str) -> String {
 /// Passes curl credentials via `-K -` stdin so passwords never appear on the process command line.
 fn run_curl_with_auth(mut cmd: Command, url: &RemoteUrl, op_name: &str) -> CoreResult<String> {
     let config_stdin = url.username.as_deref().filter(|u| !u.is_empty()).map(|u| {
-        let raw = match url.password.as_deref() {
-            Some(pw) => format!("{u}:{pw}"),
-            None => u.to_string(),
-        };
+        let raw = format!("{u}:{}", url.password.as_deref().unwrap_or_default());
         let escaped = raw.replace('\\', r"\\").replace('"', r#"\""#);
         format!("user = \"{escaped}\"\n")
     });
@@ -843,4 +879,17 @@ fn percent_encode_segment(seg: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webdav_listing_requires_a_multistatus_response() {
+        assert_eq!(read_multistatus("<xml/>\n207 ").unwrap(), "<xml/>");
+        assert!(read_multistatus("<html/>\n200 ").is_err());
+        let moved = read_multistatus("\n301 https://example.org/dav/").unwrap_err();
+        assert!(moved.to_string().contains("https://example.org/dav/"));
+    }
 }

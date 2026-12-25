@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
+use crate::explorer_window::expand_env_vars;
 use explorer_core::cli::normalize_drive_input;
 use explorer_core::{AppConfig, Location};
 use explorer_win32::shell_ops::shell_execute;
@@ -269,7 +270,8 @@ impl RunDialog {
             unsafe { SendMessageW(self.admin_check, BM_GETCHECK, WPARAM(0), LPARAM(0)) }.0 != 0;
 
         let (program, args) = split_command_and_args(&cmd);
-        let program = normalize_drive_input(&program);
+        let program = normalize_drive_input(&expand_env_vars(&program));
+        let args = args.map(|arguments| expand_env_vars(&arguments));
         Some((self.hwnd, program, args, run_admin))
     }
 }

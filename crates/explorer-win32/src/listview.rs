@@ -3,13 +3,13 @@
 use std::cell::RefCell;
 use std::path::Path;
 
+use explorer_core::local_time::utc_filetime_to_local;
 use explorer_core::{
     format_attrs_utf16, format_filetime_utf16, format_size_utf16, format_type_utf16, DirectoryView,
     SelectionSet, ViewMode,
 };
 use windows::core::{implement, Error, IUnknown, BSTR, PCWSTR, PWSTR, VARIANT};
-use windows::Win32::Foundation::{E_INVALIDARG, FILETIME, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+use windows::Win32::Foundation::{E_INVALIDARG, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Accessibility::{
     IGridItemProvider, IGridItemProvider_Impl, IGridProvider, IGridProvider_Impl,
     IRawElementProviderSimple, IRawElementProviderSimple_Impl, ProviderOptions,
@@ -24,12 +24,12 @@ use windows::Win32::UI::Controls::{
     LVCF_WIDTH, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
     LVM_DELETEALLITEMS, LVM_EDITLABELW, LVM_ENSUREVISIBLE, LVM_GETEDITCONTROL, LVM_GETHEADER,
     LVM_GETITEMCOUNT, LVM_GETITEMTEXTW, LVM_GETNEXTITEM, LVM_GETSELECTEDCOUNT, LVM_INSERTCOLUMNW,
-    LVM_REDRAWITEMS, LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST,
-    LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVM_SETVIEW,
-    LVNI_FOCUSED, LVNI_SELECTED, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL, LVSIL_NORMAL,
-    LVSIL_SMALL, LVS_EDITLABELS, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP,
-    LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LV_VIEW_DETAILS,
-    LV_VIEW_ICON, LV_VIEW_LIST, LV_VIEW_SMALLICON, NMLVDISPINFOW, NMLVFINDITEMW,
+    LVM_REDRAWITEMS, LVM_SETBKCOLOR, LVM_SETCOLUMNW, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
+    LVM_SETVIEW, LVNI_FOCUSED, LVNI_SELECTED, LVSICF_NOINVALIDATEALL, LVSICF_NOSCROLL,
+    LVSIL_NORMAL, LVSIL_SMALL, LVS_EDITLABELS, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
+    LVS_EX_INFOTIP, LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS,
+    LV_VIEW_DETAILS, LV_VIEW_ICON, LV_VIEW_LIST, LV_VIEW_SMALLICON, NMLVDISPINFOW, NMLVFINDITEMW,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -232,6 +232,39 @@ impl VirtualListView {
         }
     }
 
+    /// Changes the title of an existing column.
+    pub fn set_column_title(&self, index: usize, title: &str) {
+        let mut wide = to_wide(title);
+        let mut column = LVCOLUMNW {
+            mask: LVCF_TEXT,
+            pszText: windows::core::PWSTR(wide.as_mut_ptr()),
+            ..LVCOLUMNW::default()
+        };
+        unsafe {
+            let _ = SendMessageW(
+                self.hwnd,
+                LVM_SETCOLUMNW,
+                WPARAM(index),
+                LPARAM(std::ptr::from_mut(&mut column) as isize),
+            );
+        }
+    }
+
+    /// Writes `text` into the buffer offered by `LVN_GETDISPINFOW`, shortening it if needed.
+    pub fn write_cell_text(lvdi: &mut NMLVDISPINFOW, text: &str) {
+        let capacity = usize::try_from(lvdi.item.cchTextMax).unwrap_or(0);
+        if lvdi.item.pszText.is_null() || capacity == 0 {
+            return;
+        }
+        let buffer = unsafe { std::slice::from_raw_parts_mut(lvdi.item.pszText.0, capacity) };
+        let mut length = 0;
+        for (slot, unit) in buffer[..capacity - 1].iter_mut().zip(text.encode_utf16()) {
+            *slot = unit;
+            length += 1;
+        }
+        buffer[length] = 0;
+    }
+
     /// Clears selection, selects and focuses `row`, and optionally scrolls it into view.
     pub fn set_focus_and_select(&self, row: usize, ensure_visible: bool) {
         let both = LVIS_SELECTED.0 | LVIS_FOCUSED.0;
@@ -243,6 +276,18 @@ impl VirtualListView {
                 unsafe {
                     let _ = SendMessageW(self.hwnd, LVM_ENSUREVISIBLE, WPARAM(row), LPARAM(0));
                 }
+            }
+        }
+    }
+
+    /// Moves the focus to `row` without changing which rows are selected.
+    pub fn set_focus_only(&self, row: usize) {
+        if let Ok(idx) = i32::try_from(row) {
+            // Clearing first makes Windows report the focus even when the row number is the same.
+            self.set_item_state_raw(-1, 0, LVIS_FOCUSED.0);
+            self.set_item_state_raw(idx, LVIS_FOCUSED.0, LVIS_FOCUSED.0);
+            unsafe {
+                let _ = SendMessageW(self.hwnd, LVM_ENSUREVISIBLE, WPARAM(row), LPARAM(0));
             }
         }
     }
@@ -340,8 +385,7 @@ impl VirtualListView {
             self.set_item_state_raw(-1, LVIS_SELECTED.0, LVIS_SELECTED.0);
         } else {
             self.set_item_state_raw(-1, 0, LVIS_SELECTED.0);
-            // Bound synchronous per-item Win32 messages to keep UI responsive on huge selections.
-            for row in set.selected_indices().take(4096) {
+            for row in set.selected_indices() {
                 if let Ok(idx) = i32::try_from(row) {
                     self.set_item_state_raw(idx, LVIS_SELECTED.0, LVIS_SELECTED.0);
                 }
@@ -356,7 +400,7 @@ impl VirtualListView {
 
     /// Fulfills `LVN_GETDISPINFOW` lazily for a single visible row without heap allocations.
     ///
-    /// Converts UTC `FILETIME` timestamps to local time via `FileTimeToLocalFileTime` and hides
+    /// Converts UTC `FILETIME` timestamps to local time with the offset valid on that date and hides
     /// known file extensions when `show_extensions` is `false`.
     pub fn handle_get_disp_info(
         lvdi: &mut NMLVDISPINFOW,
@@ -652,21 +696,4 @@ unsafe extern "system" fn listview_uia_subclass_proc(
     }
     // SAFETY: Standard ComCtl32 subclass chain call.
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
-}
-
-fn utc_filetime_to_local(utc_ft: u64) -> u64 {
-    if utc_ft == 0 {
-        return 0;
-    }
-    let ft_in = FILETIME {
-        dwLowDateTime: utc_ft as u32,
-        dwHighDateTime: (utc_ft >> 32) as u32,
-    };
-    let mut ft_local = FILETIME::default();
-    // SAFETY: Stack-allocated `FILETIME` structs passed to Win32 `FileTimeToLocalFileTime`.
-    if unsafe { FileTimeToLocalFileTime(&ft_in, &mut ft_local) }.is_ok() {
-        u64::from(ft_local.dwLowDateTime) | (u64::from(ft_local.dwHighDateTime) << 32)
-    } else {
-        utc_ft
-    }
 }

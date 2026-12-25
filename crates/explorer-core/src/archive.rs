@@ -3,25 +3,28 @@
 //! and cooperative cancellation.
 //!
 //! `.zip` uses the pure-Rust `zip` crate; `.7z`, `.rar` (extract), `.iso`, `.tar.*`, and `.cab`
-//! use Windows 11's built-in `System32\tar.exe` (`bsdtar`/`libarchive`) with `CREATE_NO_WINDOW`.
+//! use the `libarchive` library that Windows ships as `System32\archiveint.dll`.
 
-use std::fs::{self, File};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tempfile::NamedTempFile;
+use std::time::SystemTime;
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
+use tempfile::{NamedTempFile, TempPath};
+use windows::core::s;
+use windows::Win32::Foundation::SYSTEMTIME;
+use zip::read::ZipFile;
 use zip::write::SimpleFileOptions;
-use zip::{AesMode, CompressionMethod, ZipArchive, ZipWriter};
+use zip::{AesMode, CompressionMethod, ExtraField, ZipArchive, ZipWriter};
 
+use crate::libarchive::{ArchiveReader, ArchiveWriter, EntryKind, WriterFormat};
+use crate::local_time::{local_calendar, system_time_from_filetime, utc_from_local_calendar};
 use crate::{CoreError, CoreResult};
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
 
 /// Supported archive formats for compression and/or extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,7 +229,7 @@ pub fn compress_archive_with_password(
                 )
                 .into());
             }
-            compress_with_bsdtar(sources, dest_path, format, level, cancel, on_progress)
+            compress_with_libarchive(sources, dest_path, format, level, cancel, on_progress)
         }
     }
 }
@@ -267,7 +270,12 @@ pub fn extract_archive_with_password(
             cancel,
             on_progress,
         ),
-        _ => extract_with_bsdtar(archive_path, dest_dir, cancel, on_progress),
+        _ if password.is_some_and(|p| !p.is_empty()) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Passwords work only for ZIP archives. Clear the password to extract this archive",
+        )
+        .into()),
+        _ => extract_with_libarchive(archive_path, dest_dir, cancel, on_progress),
     }
 }
 
@@ -296,18 +304,7 @@ fn compress_to_zip_with_level(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(usize, usize),
 ) -> CoreResult<usize> {
-    let mut plan: Vec<(PathBuf, String)> = Vec::new();
-    for src in sources {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "zip cancelled").into());
-        }
-        let base_name = src
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source has no filename"))?;
-        collect_zip_inputs(src, &base_name, &mut plan, cancel)?;
-    }
-
+    let plan = plan_inputs(sources, cancel)?;
     let mut output = new_output(dest_zip)?;
     let mut writer = ZipWriter::new(output.as_file_mut());
     let mut options = match level {
@@ -334,7 +331,9 @@ fn compress_to_zip_with_level(
         if cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "zip cancelled").into());
         }
-        if disk_path.is_dir() {
+        let metadata = fs::metadata(disk_path)?;
+        let options = zip_time(&metadata).map_or(options, |time| options.last_modified_time(time));
+        if metadata.is_dir() {
             let dir_entry = if zip_name.ends_with('/') {
                 zip_name.clone()
             } else {
@@ -375,17 +374,19 @@ fn copy_cancellable(
     reader: &mut impl Read,
     writer: &mut impl Write,
     cancel: &AtomicBool,
-) -> io::Result<()> {
+) -> io::Result<u64> {
     let mut buf = [0u8; 64 * 1024];
+    let mut copied = 0u64;
     loop {
         check_cancelled(cancel)?;
         let n = match reader.read(&mut buf) {
-            Ok(0) => return Ok(()),
+            Ok(0) => return Ok(copied),
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
         writer.write_all(&buf[..n])?;
+        copied += n as u64;
     }
 }
 
@@ -414,26 +415,111 @@ fn new_output(path: &Path) -> io::Result<NamedTempFile> {
     NamedTempFile::new_in(parent)
 }
 
-fn system_bsdtar_path() -> PathBuf {
-    let sys_root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let native = sys_root.join("System32").join("tar.exe");
-    if native.is_file() {
-        native
-    } else {
-        PathBuf::from("tar.exe")
+fn plan_inputs(sources: &[PathBuf], cancel: &AtomicBool) -> CoreResult<Vec<(PathBuf, String)>> {
+    let mut plan = Vec::new();
+    let mut roots = HashSet::new();
+    for src in sources {
+        let base_name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source has no filename"))?;
+        if !roots.insert(base_name.to_lowercase()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Two selected items are both named {base_name}"),
+            )
+            .into());
+        }
+        collect_zip_inputs(src, &base_name, &mut plan, cancel)?;
     }
+    Ok(plan)
 }
 
-fn bsdtar_command() -> Command {
-    let mut cmd = Command::new(system_bsdtar_path());
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW_FLAG);
-    cmd
+pub(crate) fn zip_time(metadata: &Metadata) -> Option<zip::DateTime> {
+    let local = local_calendar(metadata.last_write_time())?;
+    zip::DateTime::from_date_and_time(
+        local.wYear,
+        local.wMonth as u8,
+        local.wDay as u8,
+        local.wHour as u8,
+        local.wMinute as u8,
+        local.wSecond as u8,
+    )
+    .ok()
 }
 
-fn compress_with_bsdtar(
+pub(crate) fn zip_entry_modified<R: Read>(entry: &ZipFile<'_, R>) -> Option<SystemTime> {
+    let exact = entry.extra_data_fields().find_map(|field| match field {
+        ExtraField::ExtendedTimestamp(times) => times.mod_time(),
+        _ => None,
+    });
+    if let Some(seconds) = exact {
+        return SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(seconds.into()));
+    }
+    let time = entry.last_modified()?;
+    let local = SYSTEMTIME {
+        wYear: time.year(),
+        wMonth: time.month().into(),
+        wDay: time.day().into(),
+        wHour: time.hour().into(),
+        wMinute: time.minute().into(),
+        wSecond: time.second().into(),
+        ..SYSTEMTIME::default()
+    };
+    utc_from_local_calendar(&local).and_then(system_time_from_filetime)
+}
+
+fn writer_format(format: ArchiveFormat, level: CompressionLevel) -> CoreResult<WriterFormat> {
+    use CompressionLevel::{Fast, Maximum, Normal, Store};
+    let tar = |filter, options| WriterFormat {
+        container: s!("archive_write_set_format_pax_restricted"),
+        filter,
+        options,
+    };
+    Ok(match format {
+        ArchiveFormat::SevenZip => WriterFormat {
+            container: s!("archive_write_set_format_7zip"),
+            filter: None,
+            options: Some(match level {
+                Store => s!("compression=store"),
+                Fast => s!("compression-level=1"),
+                Normal => s!("compression-level=5"),
+                Maximum => s!("compression-level=9"),
+            }),
+        },
+        ArchiveFormat::Iso => WriterFormat {
+            container: s!("archive_write_set_format_iso9660"),
+            filter: None,
+            options: None,
+        },
+        ArchiveFormat::Tar => tar(None, None),
+        ArchiveFormat::TarZst => tar(
+            Some(s!("archive_write_add_filter_zstd")),
+            Some(match level {
+                Store | Fast => s!("compression-level=1"),
+                Normal => s!("compression-level=3"),
+                Maximum => s!("compression-level=19"),
+            }),
+        ),
+        ArchiveFormat::TarGz | ArchiveFormat::TarXz | ArchiveFormat::TarBz2 => tar(
+            Some(match format {
+                ArchiveFormat::TarGz => s!("archive_write_add_filter_gzip"),
+                ArchiveFormat::TarXz => s!("archive_write_add_filter_xz"),
+                _ => s!("archive_write_add_filter_bzip2"),
+            }),
+            Some(match level {
+                Store | Fast => s!("compression-level=1"),
+                Normal => s!("compression-level=6"),
+                Maximum => s!("compression-level=9"),
+            }),
+        ),
+        ArchiveFormat::Zip | ArchiveFormat::Rar | ArchiveFormat::Cab => {
+            return Err(io::Error::from(io::ErrorKind::Unsupported).into())
+        }
+    })
+}
+
+fn compress_with_libarchive(
     sources: &[PathBuf],
     dest_path: &Path,
     format: ArchiveFormat,
@@ -441,152 +527,192 @@ fn compress_with_bsdtar(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(usize, usize),
 ) -> CoreResult<usize> {
+    let plan = plan_inputs(sources, cancel)?;
     let output = new_output(dest_path)?.into_temp_path();
-    let base_dir = sources[0]
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-
-    let mut cmd = bsdtar_command();
-    cmd.arg("-c");
-    match format {
-        ArchiveFormat::SevenZip => {
-            cmd.arg("--format").arg("7zip");
-            let lvl = match level {
-                CompressionLevel::Store => "compression-level=0",
-                CompressionLevel::Fast => "compression-level=1",
-                CompressionLevel::Normal => "compression-level=5",
-                CompressionLevel::Maximum => "compression-level=9",
-            };
-            cmd.arg("--options").arg(lvl);
-        }
-        ArchiveFormat::Iso => {
-            cmd.arg("--format").arg("iso9660");
-        }
-        ArchiveFormat::TarGz => {
-            cmd.arg("-z");
-        }
-        ArchiveFormat::TarZst => {
-            cmd.arg("--zstd");
-        }
-        ArchiveFormat::TarXz => {
-            cmd.arg("-J");
-        }
-        ArchiveFormat::TarBz2 => {
-            cmd.arg("-j");
-        }
-        ArchiveFormat::Tar => {}
-        _ => {}
-    }
-
-    cmd.arg("-f").arg(&output);
-    cmd.arg("-C").arg(base_dir).arg("--");
-    for src in sources {
-        if let Ok(rel) = src.strip_prefix(base_dir) {
-            cmd.arg(rel);
+    let mut writer = ArchiveWriter::create(&output, &writer_format(format, level)?)?;
+    let total = plan.len();
+    for (index, (disk_path, name)) in plan.iter().enumerate() {
+        check_cancelled(cancel)?;
+        let metadata = fs::metadata(disk_path)?;
+        let modified = metadata.modified().ok();
+        if metadata.is_dir() {
+            writer.start_entry(name, true, 0, modified)?;
         } else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Select files from a single folder for this archive format",
-            )
-            .into());
+            let source = File::open(disk_path)?;
+            let size = source.metadata()?.len();
+            writer.start_entry(name, false, size, modified)?;
+            let copied = copy_cancellable(&mut source.take(size), &mut writer, cancel)
+                .map_err(|err| explain_unwritable_name(err, name))?;
+            if copied != size {
+                return Err(io::Error::other(format!(
+                    "{} changed while it was being archived",
+                    disk_path.display()
+                ))
+                .into());
+            }
         }
+        on_progress(index + 1, total);
     }
-
-    let out = cmd.output()?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(io::Error::other(if stderr.is_empty() {
-            format!("archive creation failed with status {}", out.status)
-        } else {
-            stderr
-        })
-        .into());
+    writer.finish()?;
+    if format == ArchiveFormat::Iso {
+        verify_entry_names(&output, &plan, cancel)?;
     }
-    on_progress(sources.len(), sources.len());
     check_cancelled(cancel)?;
     output.persist_noclobber(dest_path).map_err(|e| e.error)?;
-    Ok(sources.len())
+    Ok(total)
 }
 
-fn extract_with_bsdtar(
+fn unwritable_name(name: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("This format cannot store the name {name}. Choose ZIP or 7z instead"),
+    )
+}
+
+fn explain_unwritable_name(err: io::Error, name: &str) -> io::Error {
+    if err.kind() == io::ErrorKind::WriteZero {
+        unwritable_name(name)
+    } else {
+        err
+    }
+}
+
+fn verify_entry_names(
+    archive: &Path,
+    plan: &[(PathBuf, String)],
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let mut reader = ArchiveReader::open(archive)?;
+    let mut stored = HashSet::new();
+    while let Some(entry) = reader.next_entry()? {
+        check_cancelled(cancel)?;
+        stored.insert(
+            entry
+                .path
+                .to_string_lossy()
+                .trim_end_matches('/')
+                .to_lowercase(),
+        );
+    }
+    match plan
+        .iter()
+        .find(|(_, name)| !stored.contains(&name.to_lowercase()))
+    {
+        Some((_, name)) => Err(unwritable_name(name)),
+        None => Ok(()),
+    }
+}
+
+/// Extracted files waiting next to their targets until the whole archive has been read.
+#[derive(Default)]
+struct Staging(HashMap<String, (TempPath, PathBuf)>);
+
+impl Staging {
+    fn add(
+        &mut self,
+        reader: &mut impl Read,
+        target: PathBuf,
+        modified: Option<SystemTime>,
+        cancel: &AtomicBool,
+    ) -> io::Result<()> {
+        let mut file = new_output(&target)?;
+        copy_cancellable(reader, file.as_file_mut(), cancel)?;
+        if let Some(time) = modified {
+            let _ = file.as_file().set_modified(time);
+        }
+        let staged = (file.into_temp_path(), target);
+        match self.0.entry(staged.1.to_string_lossy().to_lowercase()) {
+            Entry::Occupied(existing) if existing.get().1 != staged.1 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "The archive contains two names that Windows treats as the same: {}",
+                        staged.1.display()
+                    ),
+                ))
+            }
+            Entry::Occupied(mut existing) => {
+                existing.insert(staged);
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(staged);
+            }
+        }
+        Ok(())
+    }
+
+    fn publish(self) -> io::Result<()> {
+        for (file, target) in self.0.into_values() {
+            file.persist_noclobber(target).map_err(|e| e.error)?;
+        }
+        Ok(())
+    }
+}
+
+fn resolve_target(dest_dir: &Path, entry_name: &OsStr) -> io::Result<PathBuf> {
+    let mut target = dest_dir.to_path_buf();
+    for part in Path::new(entry_name).components() {
+        match part {
+            Component::Normal(name) if !name.to_string_lossy().contains(':') => target.push(name),
+            Component::CurDir => continue,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "unsafe archive entry path rejected: {}",
+                        entry_name.to_string_lossy()
+                    ),
+                ))
+            }
+        }
+        if fs::symlink_metadata(&target).is_ok_and(|metadata| is_link(&metadata)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Cannot extract through a link: {}", target.display()),
+            ));
+        }
+    }
+    Ok(target)
+}
+
+fn extract_with_libarchive(
     archive_path: &Path,
     dest_dir: &Path,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(usize, usize),
 ) -> CoreResult<usize> {
-    check_cancelled(cancel)?;
-    // Pre-scan archive member paths to prevent Zip-Slip, ADS, and link traversal.
-    let list_out = bsdtar_command().arg("-tf").arg(archive_path).output()?;
-    if !list_out.status.success() {
-        let stderr = String::from_utf8_lossy(&list_out.stderr).trim().to_string();
-        return Err(io::Error::other(if stderr.is_empty() {
-            format!("failed to inspect archive: {}", archive_path.display())
-        } else {
-            stderr
-        })
-        .into());
-    }
-    let listing = String::from_utf8_lossy(&list_out.stdout);
-    let mut entry_count = 0usize;
-    for raw_line in listing.lines() {
-        check_cancelled(cancel)?;
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let p = Path::new(trimmed);
-        let mut output = dest_dir.to_path_buf();
-        for comp in p.components() {
-            match comp {
-                Component::Normal(name) if !name.to_string_lossy().contains(':') => {
-                    output.push(name);
-                }
-                Component::CurDir => continue,
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("unsafe archive entry path rejected: {trimmed}"),
-                    )
-                    .into());
-                }
-            }
-            if let Ok(meta) = fs::symlink_metadata(&output) {
-                if is_link(&meta) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("Cannot extract through a link: {}", output.display()),
-                    )
-                    .into());
-                }
-            }
-        }
-        if !output.is_dir() {
-            ensure_available(&output)?;
-        }
-        entry_count += 1;
-    }
-
-    check_cancelled(cancel)?;
+    let mut reader = ArchiveReader::open(archive_path)?;
+    let mut staging = Staging::default();
+    let mut extracted = 0usize;
     fs::create_dir_all(dest_dir)?;
-    let out = bsdtar_command()
-        .arg("-xkf")
-        .arg(archive_path)
-        .arg("-C")
-        .arg(dest_dir)
-        .output()?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(io::Error::other(if stderr.is_empty() {
-            format!("archive extraction failed with status {}", out.status)
-        } else {
-            stderr
-        })
-        .into());
+    while let Some(entry) = reader.next_entry()? {
+        check_cancelled(cancel)?;
+        let name = entry.path.to_string_lossy();
+        if entry.encrypted {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "This archive is protected with a password. OxiPlorer opens passwords only for ZIP archives",
+            )
+            .into());
+        }
+        let target = resolve_target(dest_dir, &entry.path)?;
+        match entry.kind {
+            EntryKind::Directory => fs::create_dir_all(&target)?,
+            EntryKind::File => staging.add(&mut reader, target, entry.modified, cancel)?,
+            EntryKind::Link | EntryKind::Other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("Cannot extract a link or special file: {name}"),
+                )
+                .into())
+            }
+        }
+        extracted += 1;
     }
-    let count = entry_count.max(1);
-    on_progress(count, count);
-    Ok(count)
+    check_cancelled(cancel)?;
+    staging.publish()?;
+    on_progress(extracted, extracted);
+    Ok(extracted)
 }
 
 /// Extracts `zip_path` into `dest_dir`, rejecting any Zip-Slip path traversal entries.
@@ -615,7 +741,7 @@ fn extract_zip_with_password(
     let mut extracted = 0usize;
     // Close each staging file promptly. Only publish after all entries have
     // been read successfully, including the ZIP reader's integrity checks.
-    let mut staged = Vec::new();
+    let mut staging = Staging::default();
 
     for i in 0..total {
         if cancel.load(Ordering::Relaxed) {
@@ -634,46 +760,19 @@ fn extract_zip_with_password(
             )
             .into());
         };
-        let mut out_path = dest_dir.to_path_buf();
-        for part in rel.components() {
-            match part {
-                Component::Normal(name) if !name.to_string_lossy().contains(':') => {
-                    out_path.push(name)
-                }
-                Component::CurDir => continue,
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "Unsupported archive entry name",
-                    )
-                    .into())
-                }
-            }
-            if let Ok(metadata) = fs::symlink_metadata(&out_path) {
-                if is_link(&metadata) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("Cannot extract through a link: {}", out_path.display()),
-                    )
-                    .into());
-                }
-            }
-        }
+        let out_path = resolve_target(dest_dir, rel.as_os_str())?;
         if entry.is_dir() {
             fs::create_dir_all(&out_path)?;
         } else {
-            let mut tmp = new_output(&out_path)?;
-            copy_cancellable(&mut entry, tmp.as_file_mut(), cancel)?;
-            staged.push((tmp.into_temp_path(), out_path));
+            let modified = zip_entry_modified(&entry);
+            staging.add(&mut entry, out_path, modified, cancel)?;
         }
         extracted += 1;
         on_progress(extracted, total);
     }
 
     check_cancelled(cancel)?;
-    for (file, path) in staged {
-        file.persist_noclobber(path).map_err(|e| e.error)?;
-    }
+    staging.publish()?;
     Ok(extracted)
 }
 

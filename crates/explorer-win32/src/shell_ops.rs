@@ -1,13 +1,17 @@
 //! Native Windows `IFileOperation` backend (with `IFileOperationProgressSink` for Undo),
 //! `ShellExecuteExW`, Properties dialog, drive enumeration, and WNet network shares.
 
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use explorer_core::{FileOpBackend, FileOpError, FileOpOutcome, UndoRecord};
+use explorer_core::{FileOpBackend, FileOpError, FileOpOutcome, Transfer, UndoRecord};
 use windows::core::{implement, HRESULT, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{HANDLE, HWND, NO_ERROR};
+use windows::Win32::Foundation::{ERROR_CANCELLED, HANDLE, HWND, NO_ERROR};
 use windows::Win32::NetworkManagement::WNet::{
     WNetAddConnection2W, WNetCloseEnum, WNetEnumResourceW, WNetOpenEnumW, CONNECT_INTERACTIVE,
     CONNECT_PROMPT, NETRESOURCEW, RESOURCETYPE_DISK, RESOURCEUSAGE_ALL, RESOURCE_CONNECTED,
@@ -16,10 +20,14 @@ use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+use windows::Win32::System::Diagnostics::Debug::Beep;
 use windows::Win32::UI::Shell::{
     FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl,
-    IShellItem, SHCreateItemFromParsingName, ShellExecuteExW, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO,
-    FOF_NOCONFIRMMKDIR, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH,
+    IShellItem, SHCreateItemFromParsingName, ShellExecuteExW, COPYENGINE_E_USER_CANCELLED,
+    COPYENGINE_S_PENDING, COPYENGINE_S_USER_IGNORED, FILEOPERATION_FLAGS,
+    FOFX_PRESERVEFILEEXTENSIONS, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    FOF_NOCONFIRMMKDIR, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT, FOF_WANTNUKEWARNING,
+    SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -45,15 +53,138 @@ pub struct DriveInfo {
 
 #[derive(Default)]
 struct SinkRecords {
+    completed: HashSet<String>,
+    skipped: bool,
+    existing: HashSet<String>,
     copied: Vec<PathBuf>,
     moved: Vec<(PathBuf, PathBuf)>,
     renamed: Option<(PathBuf, PathBuf)>,
-    recycled: Vec<UndoRecord>,
+    recycled: Vec<(PathBuf, PathBuf)>,
 }
+
+impl SinkRecords {
+    fn note_target(
+        &mut self,
+        item: Option<&IShellItem>,
+        folder: Option<&IShellItem>,
+        new_name: &PCWSTR,
+    ) {
+        let Some(folder) = shell_item_path(folder) else {
+            return;
+        };
+        let name = if new_name.is_null() {
+            None
+        } else {
+            unsafe { new_name.to_string() }
+                .ok()
+                .filter(|n| !n.is_empty())
+        };
+        let name = name
+            .map(PathBuf::from)
+            .or_else(|| shell_item_path(item).and_then(|path| path.file_name().map(PathBuf::from)));
+        if let Some(target) = name.map(|name| folder.join(name)) {
+            if fs::symlink_metadata(&target).is_ok() {
+                self.existing.insert(path_key(&target));
+            }
+        }
+    }
+
+    fn note_result(&mut self, item: Option<&IShellItem>, result: HRESULT) -> Option<PathBuf> {
+        if result == COPYENGINE_S_USER_IGNORED {
+            self.skipped = true;
+            return None;
+        }
+        // A conflict is first reported as pending, and its real result follows later.
+        if result.is_err() || result == COPYENGINE_S_PENDING {
+            return None;
+        }
+        let source = shell_item_path(item)?;
+        self.completed.insert(path_key(&source));
+        Some(source)
+    }
+
+    fn created(&self) -> Vec<PathBuf> {
+        let fresh = |path: &Path| !self.existing.contains(&path_key(path));
+        let targets: HashSet<String> = self
+            .copied
+            .iter()
+            .filter(|path| fresh(path))
+            .map(|path| path_key(path))
+            .collect();
+        self.copied
+            .iter()
+            .filter(|path| fresh(path) && !has_ancestor_in(path, &targets))
+            .cloned()
+            .collect()
+    }
+
+    fn relocated(&self) -> Vec<(PathBuf, PathBuf)> {
+        let merged = |path: &Path| path.is_dir() && self.existing.contains(&path_key(path));
+        let targets: HashSet<String> = self
+            .moved
+            .iter()
+            .filter(|(_, to)| !merged(to))
+            .map(|(_, to)| path_key(to))
+            .collect();
+        self.moved
+            .iter()
+            .filter(|(_, to)| !merged(to) && !has_ancestor_in(to, &targets))
+            .cloned()
+            .collect()
+    }
+
+    fn sent_to_bin(&self) -> Vec<(PathBuf, PathBuf)> {
+        let originals: HashSet<String> = self
+            .recycled
+            .iter()
+            .map(|(from, _)| path_key(from))
+            .collect();
+        self.recycled
+            .iter()
+            .filter(|(from, _)| !has_ancestor_in(from, &originals))
+            .cloned()
+            .collect()
+    }
+}
+
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy().trim_end_matches('\\').to_lowercase()
+}
+
+fn has_ancestor_in(path: &Path, set: &HashSet<String>) -> bool {
+    path.ancestors()
+        .skip(1)
+        .any(|ancestor| set.contains(&path_key(ancestor)))
+}
+
+const BEEP_INTERVAL: Duration = Duration::from_secs(1);
+const BEEP_LENGTH_MS: u32 = 40;
+const LOWEST_BEEP_HZ: u64 = 440;
 
 #[implement(IFileOperationProgressSink)]
 struct UndoProgressSink {
     records: Arc<Mutex<SinkRecords>>,
+    cancel: Arc<AtomicBool>,
+    next_beep: Cell<Option<Instant>>,
+}
+
+impl UndoProgressSink {
+    fn check_cancelled(&self) -> windows::core::Result<()> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(COPYENGINE_E_USER_CANCELLED.into());
+        }
+        Ok(())
+    }
+
+    /// Plays a short tone that rises from 440 to 1320 Hz as the work advances.
+    fn beep_progress(&self, total: u32, done: u32) {
+        let now = Instant::now();
+        if self.next_beep.get().is_some_and(|due| now >= due) {
+            self.next_beep.set(Some(now + BEEP_INTERVAL));
+            let rise = 2 * LOWEST_BEEP_HZ * u64::from(done.min(total)) / u64::from(total.max(1));
+            let _ = unsafe { Beep((LOWEST_BEEP_HZ + rise) as u32, BEEP_LENGTH_MS) };
+        }
+    }
 }
 
 fn shell_item_path(item: Option<&IShellItem>) -> Option<PathBuf> {
@@ -104,11 +235,14 @@ impl IFileOperationProgressSink_Impl for UndoProgressSink_Impl {
     fn PreMoveItem(
         &self,
         _dwflags: u32,
-        _psiitem: Option<&IShellItem>,
-        _psidestinationfolder: Option<&IShellItem>,
-        _psznewname: &PCWSTR,
+        psiitem: Option<&IShellItem>,
+        psidestinationfolder: Option<&IShellItem>,
+        psznewname: &PCWSTR,
     ) -> windows::core::Result<()> {
-        Ok(())
+        if let Ok(mut guard) = self.records.lock() {
+            guard.note_target(psiitem, psidestinationfolder, psznewname);
+        }
+        self.check_cancelled()
     }
     fn PostMoveItem(
         &self,
@@ -119,13 +253,10 @@ impl IFileOperationProgressSink_Impl for UndoProgressSink_Impl {
         hrmove: HRESULT,
         psinewlycreated: Option<&IShellItem>,
     ) -> windows::core::Result<()> {
-        if hrmove.is_ok() {
-            if let (Some(from), Some(to)) =
-                (shell_item_path(psiitem), shell_item_path(psinewlycreated))
-            {
-                if let Ok(mut guard) = self.records.lock() {
-                    guard.moved.push((from, to));
-                }
+        if let Ok(mut guard) = self.records.lock() {
+            let from = guard.note_result(psiitem, hrmove);
+            if let (Some(from), Some(to)) = (from, shell_item_path(psinewlycreated)) {
+                guard.moved.push((from, to));
             }
         }
         Ok(())
@@ -133,26 +264,28 @@ impl IFileOperationProgressSink_Impl for UndoProgressSink_Impl {
     fn PreCopyItem(
         &self,
         _dwflags: u32,
-        _psiitem: Option<&IShellItem>,
-        _psidestinationfolder: Option<&IShellItem>,
-        _psznewname: &PCWSTR,
+        psiitem: Option<&IShellItem>,
+        psidestinationfolder: Option<&IShellItem>,
+        psznewname: &PCWSTR,
     ) -> windows::core::Result<()> {
-        Ok(())
+        if let Ok(mut guard) = self.records.lock() {
+            guard.note_target(psiitem, psidestinationfolder, psznewname);
+        }
+        self.check_cancelled()
     }
     fn PostCopyItem(
         &self,
         _dwflags: u32,
-        _psiitem: Option<&IShellItem>,
+        psiitem: Option<&IShellItem>,
         _psidestinationfolder: Option<&IShellItem>,
         _psznewname: &PCWSTR,
         hrcopy: HRESULT,
         psinewlycreated: Option<&IShellItem>,
     ) -> windows::core::Result<()> {
-        if hrcopy.is_ok() {
-            if let Some(created) = shell_item_path(psinewlycreated) {
-                if let Ok(mut guard) = self.records.lock() {
-                    guard.copied.push(created);
-                }
+        if let Ok(mut guard) = self.records.lock() {
+            let source = guard.note_result(psiitem, hrcopy);
+            if let (Some(_), Some(created)) = (source, shell_item_path(psinewlycreated)) {
+                guard.copied.push(created);
             }
         }
         Ok(())
@@ -162,7 +295,7 @@ impl IFileOperationProgressSink_Impl for UndoProgressSink_Impl {
         _dwflags: u32,
         _psiitem: Option<&IShellItem>,
     ) -> windows::core::Result<()> {
-        Ok(())
+        self.check_cancelled()
     }
     fn PostDeleteItem(
         &self,
@@ -171,16 +304,10 @@ impl IFileOperationProgressSink_Impl for UndoProgressSink_Impl {
         hrdelete: HRESULT,
         psinewlycreated: Option<&IShellItem>,
     ) -> windows::core::Result<()> {
-        if hrdelete.is_ok() {
-            if let (Some(original), Some(recycle_path)) =
-                (shell_item_path(psiitem), shell_item_path(psinewlycreated))
-            {
-                if let Ok(mut guard) = self.records.lock() {
-                    guard.recycled.push(UndoRecord::Recycled {
-                        original,
-                        recycle_path,
-                    });
-                }
+        if let Ok(mut guard) = self.records.lock() {
+            let original = guard.note_result(psiitem, hrdelete);
+            if let (Some(original), Some(recycled)) = (original, shell_item_path(psinewlycreated)) {
+                guard.recycled.push((original, recycled));
             }
         }
         Ok(())
@@ -205,8 +332,9 @@ impl IFileOperationProgressSink_Impl for UndoProgressSink_Impl {
     ) -> windows::core::Result<()> {
         Ok(())
     }
-    fn UpdateProgress(&self, _iworktotal: u32, _iworksofar: u32) -> windows::core::Result<()> {
-        Ok(())
+    fn UpdateProgress(&self, iworktotal: u32, iworksofar: u32) -> windows::core::Result<()> {
+        self.beep_progress(iworktotal, iworksofar);
+        self.check_cancelled()
     }
     fn ResetTimer(&self) -> windows::core::Result<()> {
         Ok(())
@@ -220,10 +348,14 @@ impl IFileOperationProgressSink_Impl for UndoProgressSink_Impl {
 }
 
 /// Native Windows Shell [`FileOpBackend`] backed by COM `IFileOperation` (with UAC, native
-/// conflict/progress dialogs, Recycle Bin support, and `UndoStack` recording).
-#[derive(Debug, Clone, Copy, Default)]
+/// conflict dialogs, Recycle Bin support, and `UndoStack` recording).
+///
+/// Progress is a tone instead of a window, because screen readers read that window all the time.
+#[derive(Debug, Clone, Default)]
 pub struct WindowsShellOpBackend {
     owner_hwnd: isize,
+    silent: bool,
+    cancel: Arc<AtomicBool>,
 }
 
 impl WindowsShellOpBackend {
@@ -232,7 +364,25 @@ impl WindowsShellOpBackend {
     pub fn new(owner: HWND) -> Self {
         Self {
             owner_hwnd: owner.0 as isize,
+            silent: false,
+            cancel: Arc::default(),
         }
+    }
+
+    /// Creates a backend that never shows confirmation or error windows and makes no sound.
+    #[must_use]
+    pub fn silent() -> Self {
+        Self {
+            owner_hwnd: 0,
+            silent: true,
+            cancel: Arc::default(),
+        }
+    }
+
+    /// Returns the flag that stops the running operation once it is set.
+    #[must_use]
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
     }
 
     fn owner(&self) -> HWND {
@@ -241,8 +391,14 @@ impl WindowsShellOpBackend {
 
     fn create_file_op(
         &self,
-        flags: windows::Win32::UI::Shell::FILEOPERATION_FLAGS,
+        flags: FILEOPERATION_FLAGS,
+        first_beep: Option<Instant>,
     ) -> FileOpOutcome<(ComStaGuard, IFileOperation, Arc<Mutex<SinkRecords>>, u32)> {
+        let flags = if self.silent {
+            flags | FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI
+        } else {
+            flags | FOF_SILENT
+        };
         let com = ComStaGuard::init().map_err(win_to_op)?;
         // SAFETY: Instantiates standard Windows in-proc `CLSID_FileOperation`.
         let op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }
@@ -250,6 +406,8 @@ impl WindowsShellOpBackend {
         let records = Arc::new(Mutex::new(SinkRecords::default()));
         let sink: IFileOperationProgressSink = UndoProgressSink {
             records: Arc::clone(&records),
+            cancel: Arc::clone(&self.cancel),
+            next_beep: Cell::new(first_beep.filter(|_| !self.silent)),
         }
         .into();
         // SAFETY: Configures owner window, operation flags, and progress sink on `op`.
@@ -265,6 +423,91 @@ impl WindowsShellOpBackend {
             Ok((com, op, records, cookie))
         }
     }
+
+    fn run(
+        &self,
+        flags: FILEOPERATION_FLAGS,
+        first_beep: Instant,
+        sources: &[PathBuf],
+        queue: impl Fn(&IFileOperation, &IShellItem, usize) -> FileOpOutcome<()>,
+    ) -> FileOpOutcome<Completed> {
+        let (_com, op, records, cookie) = self.create_file_op(flags, Some(first_beep))?;
+        for (index, source) in sources.iter().enumerate() {
+            let item = create_shell_item(source)?;
+            queue(&op, &item, index)?;
+        }
+        let performed = unsafe { op.PerformOperations() };
+        let aborted = unsafe { op.GetAnyOperationsAborted() }.is_ok_and(|b| b.as_bool());
+        let _ = unsafe { op.Unadvise(cookie) };
+        drop(op);
+        let records = records
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
+        let finished = sources
+            .iter()
+            .filter(|source| records.completed.contains(&path_key(source)))
+            .count();
+        let stopped_by_user = self.cancel.load(Ordering::Relaxed) && finished < sources.len();
+        let cancelled = stopped_by_user
+            || match &performed {
+                Err(err) => {
+                    err.code() == COPYENGINE_E_USER_CANCELLED
+                        || err.code() == ERROR_CANCELLED.to_hresult()
+                }
+                Ok(()) => aborted,
+            };
+        let stopped = performed.is_err();
+        // Items finished before an error must stay undoable, so they are reported as partly done.
+        if !cancelled && records.completed.is_empty() {
+            performed.map_err(shell_failure)?;
+        }
+        let count = if cancelled || stopped || records.skipped {
+            finished
+        } else {
+            sources.len()
+        };
+        let untouched =
+            records.copied.is_empty() && records.moved.is_empty() && records.recycled.is_empty();
+        if cancelled && count == 0 && untouched {
+            return Err(FileOpError::Cancelled);
+        }
+        Ok(Completed {
+            records,
+            count,
+            cancelled,
+        })
+    }
+}
+
+struct Completed {
+    records: SinkRecords,
+    count: usize,
+    cancelled: bool,
+}
+
+impl Completed {
+    fn into_transfer(self, record: Option<UndoRecord>) -> Transfer {
+        Transfer {
+            record: record.filter(|record| !record.is_empty()),
+            completed: self.count,
+            cancelled: self.cancelled,
+        }
+    }
+}
+
+fn shell_failure(err: windows::core::Error) -> FileOpError {
+    FileOpError::Io(std::io::Error::other(err.to_string()))
+}
+
+fn split_target(target: &Path) -> FileOpOutcome<(&Path, Vec<u16>)> {
+    match (target.parent(), target.file_name()) {
+        (Some(parent), Some(name)) => Ok((parent, os_to_wide(name))),
+        _ => Err(FileOpError::InvalidInput(format!(
+            "invalid target path: {}",
+            target.display()
+        ))),
+    }
 }
 
 fn win_to_op(e: Win32Error) -> FileOpError {
@@ -279,44 +522,56 @@ fn create_shell_item(path: &Path) -> FileOpOutcome<IShellItem> {
 }
 
 impl FileOpBackend for WindowsShellOpBackend {
-    fn copy(&self, sources: &[PathBuf], dest_dir: &Path) -> FileOpOutcome<UndoRecord> {
-        let (_com, op, records, cookie) =
-            self.create_file_op(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR)?;
-        let dest_item = create_shell_item(dest_dir)?;
-        for src in sources {
-            let item = create_shell_item(src)?;
-            // SAFETY: Queues single copy item on `IFileOperation`.
-            unsafe { op.CopyItem(&item, &dest_item, PCWSTR::null(), None) }
-                .map_err(|e| FileOpError::Io(std::io::Error::other(e.to_string())))?;
+    fn copy(&self, sources: &[PathBuf], dest_dir: &Path) -> FileOpOutcome<Transfer> {
+        let dest_key = path_key(dest_dir);
+        let duplicates = sources
+            .iter()
+            .all(|source| source.parent().is_some_and(|p| path_key(p) == dest_key));
+        let mut flags = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR;
+        if duplicates {
+            flags |= FOF_RENAMEONCOLLISION | FOFX_PRESERVEFILEEXTENSIONS;
         }
-        // SAFETY: Executes queued operations and unregisters progress sink.
-        let perf = unsafe { op.PerformOperations() };
-        let _ = unsafe { op.Unadvise(cookie) };
-        drop(dest_item);
-        drop(op);
-        perf.map_err(|e| FileOpError::Io(std::io::Error::other(e.to_string())))?;
-        let created = records.lock().map(|r| r.copied.clone()).unwrap_or_default();
-        Ok(UndoRecord::CopyCreated(created))
+        let _com = ComStaGuard::init().map_err(win_to_op)?;
+        let dest = create_shell_item(dest_dir)?;
+        let done = self.run(flags, Instant::now(), sources, |op, item, _| {
+            unsafe { op.CopyItem(item, &dest, PCWSTR::null(), None) }.map_err(shell_failure)
+        })?;
+        let created = done.records.created();
+        Ok(done.into_transfer(Some(UndoRecord::Created(created))))
     }
 
-    fn move_items(&self, sources: &[PathBuf], dest_dir: &Path) -> FileOpOutcome<UndoRecord> {
-        let (_com, op, records, cookie) =
-            self.create_file_op(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR)?;
-        let dest_item = create_shell_item(dest_dir)?;
-        for src in sources {
-            let item = create_shell_item(src)?;
-            // SAFETY: Queues single move item on `IFileOperation`.
-            unsafe { op.MoveItem(&item, &dest_item, PCWSTR::null(), None) }
-                .map_err(|e| FileOpError::Io(std::io::Error::other(e.to_string())))?;
-        }
-        // SAFETY: Executes queued operations and unregisters progress sink.
-        let perf = unsafe { op.PerformOperations() };
-        let _ = unsafe { op.Unadvise(cookie) };
-        drop(dest_item);
-        drop(op);
-        perf.map_err(|e| FileOpError::Io(std::io::Error::other(e.to_string())))?;
-        let items = records.lock().map(|r| r.moved.clone()).unwrap_or_default();
-        Ok(UndoRecord::Move { items })
+    fn move_items(&self, sources: &[PathBuf], dest_dir: &Path) -> FileOpOutcome<Transfer> {
+        let _com = ComStaGuard::init().map_err(win_to_op)?;
+        let dest = create_shell_item(dest_dir)?;
+        let done = self.run(
+            FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR,
+            Instant::now(),
+            sources,
+            |op, item, _| {
+                unsafe { op.MoveItem(item, &dest, PCWSTR::null(), None) }.map_err(shell_failure)
+            },
+        )?;
+        let items = done.records.relocated();
+        Ok(done.into_transfer(Some(UndoRecord::Move { items })))
+    }
+
+    fn relocate(&self, items: &[(PathBuf, PathBuf)]) -> FileOpOutcome<Transfer> {
+        let _com = ComStaGuard::init().map_err(win_to_op)?;
+        let sources: Vec<PathBuf> = items.iter().map(|(from, _)| from.clone()).collect();
+        let done = self.run(
+            FOF_NOCONFIRMMKDIR,
+            Instant::now(),
+            &sources,
+            |op, item, index| {
+                let (parent, name) = split_target(&items[index].1)?;
+                fs::create_dir_all(parent)?;
+                let folder = create_shell_item(parent)?;
+                unsafe { op.MoveItem(item, &folder, PCWSTR(name.as_ptr()), None) }
+                    .map_err(shell_failure)
+            },
+        )?;
+        let items = done.records.relocated();
+        Ok(done.into_transfer(Some(UndoRecord::Move { items })))
     }
 
     fn rename(&self, source: &Path, new_name: &str) -> FileOpOutcome<UndoRecord> {
@@ -325,7 +580,7 @@ impl FileOpBackend for WindowsShellOpBackend {
                 "invalid filename for rename".to_string(),
             ));
         }
-        let (_com, op, records, cookie) = self.create_file_op(FOF_ALLOWUNDO)?;
+        let (_com, op, records, cookie) = self.create_file_op(FOF_ALLOWUNDO, None)?;
         let item = create_shell_item(source)?;
         let wide_name = to_wide(new_name);
         // SAFETY: Queues rename operation with NUL-terminated UTF-16 new name.
@@ -334,9 +589,13 @@ impl FileOpBackend for WindowsShellOpBackend {
         // SAFETY: Performs rename and unadvises progress sink.
         let perf = unsafe { op.PerformOperations() };
         let _ = unsafe { op.Unadvise(cookie) };
+        let aborted = unsafe { op.GetAnyOperationsAborted() }.is_ok_and(|b| b.as_bool());
         drop(item);
         drop(op);
-        perf.map_err(|e| FileOpError::Io(std::io::Error::other(e.to_string())))?;
+        perf.map_err(shell_failure)?;
+        if aborted {
+            return Err(FileOpError::Cancelled);
+        }
         let pair = records.lock().ok().and_then(|r| r.renamed.clone());
         let (from, to) = pair.unwrap_or_else(|| {
             let to_fallback = source
@@ -347,46 +606,31 @@ impl FileOpBackend for WindowsShellOpBackend {
         Ok(UndoRecord::Rename { from, to })
     }
 
-    fn delete_to_recycle(&self, sources: &[PathBuf]) -> FileOpOutcome<Vec<UndoRecord>> {
-        let (_com, op, records, cookie) =
-            self.create_file_op(FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE)?;
-        for src in sources {
-            let item = create_shell_item(src)?;
-            // SAFETY: Queues recycle deletion item on `IFileOperation`.
-            unsafe { op.DeleteItem(&item, None) }
-                .map_err(|e| FileOpError::Io(std::io::Error::other(e.to_string())))?;
-        }
-        // SAFETY: Performs deletion and unadvises progress sink.
-        let perf = unsafe { op.PerformOperations() };
-        let _ = unsafe { op.Unadvise(cookie) };
-        drop(op);
-        perf.map_err(|e| FileOpError::Io(std::io::Error::other(e.to_string())))?;
-        let recycled = records
-            .lock()
-            .map(|r| r.recycled.clone())
-            .unwrap_or_default();
-        Ok(recycled)
+    fn delete_to_recycle(&self, sources: &[PathBuf]) -> FileOpOutcome<Transfer> {
+        let flags = FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING;
+        let done = self.run(
+            flags,
+            Instant::now() + BEEP_INTERVAL,
+            sources,
+            |op, item, _| unsafe { op.DeleteItem(item, None) }.map_err(shell_failure),
+        )?;
+        let items = done.records.sent_to_bin();
+        Ok(done.into_transfer(Some(UndoRecord::Recycled { items })))
     }
 
-    fn delete_permanent(&self, sources: &[PathBuf]) -> FileOpOutcome<()> {
-        let (_com, op, _records, cookie) =
-            self.create_file_op(windows::Win32::UI::Shell::FILEOPERATION_FLAGS(0))?;
-        for src in sources {
-            let item = create_shell_item(src)?;
-            // SAFETY: Queues permanent deletion item on `IFileOperation`.
-            unsafe { op.DeleteItem(&item, None) }
-                .map_err(|e| FileOpError::Io(std::io::Error::other(e.to_string())))?;
-        }
-        // SAFETY: Performs permanent deletion and unadvises progress sink.
-        let perf = unsafe { op.PerformOperations() };
-        let _ = unsafe { op.Unadvise(cookie) };
-        drop(op);
-        perf.map_err(|e| FileOpError::Io(std::io::Error::other(e.to_string())))
+    fn delete_permanent(&self, sources: &[PathBuf]) -> FileOpOutcome<Transfer> {
+        let done = self.run(
+            FILEOPERATION_FLAGS(0),
+            Instant::now() + BEEP_INTERVAL,
+            sources,
+            |op, item, _| unsafe { op.DeleteItem(item, None) }.map_err(shell_failure),
+        )?;
+        Ok(done.into_transfer(None))
     }
 
     fn create_dir(&self, path: &Path) -> FileOpOutcome<UndoRecord> {
         fs::create_dir(path)?;
-        Ok(UndoRecord::CreateDir(path.to_path_buf()))
+        Ok(UndoRecord::Created(vec![path.to_path_buf()]))
     }
 
     fn create_file(&self, path: &Path) -> FileOpOutcome<UndoRecord> {
@@ -394,29 +638,7 @@ impl FileOpBackend for WindowsShellOpBackend {
             .create_new(true)
             .write(true)
             .open(path)?;
-        Ok(UndoRecord::CreateFile(path.to_path_buf()))
-    }
-
-    fn restore_recycled(&self, recycle_path: &Path, original: &Path) -> FileOpOutcome<()> {
-        let dest_dir = original
-            .parent()
-            .ok_or_else(|| FileOpError::InvalidInput("original path has no parent".to_string()))?;
-        let new_name = original
-            .file_name()
-            .ok_or_else(|| FileOpError::InvalidInput("original path has no name".to_string()))?;
-        let (_com, op, _records, cookie) = self.create_file_op(FOF_NOCONFIRMMKDIR)?;
-        let src_item = create_shell_item(recycle_path)?;
-        let dst_item = create_shell_item(dest_dir)?;
-        let wide_name = os_to_wide(new_name);
-        // SAFETY: Restores recycled item back to `dest_dir` under `new_name`.
-        unsafe { op.MoveItem(&src_item, &dst_item, PCWSTR(wide_name.as_ptr()), None) }
-            .map_err(|e| FileOpError::Io(std::io::Error::other(e.to_string())))?;
-        let perf = unsafe { op.PerformOperations() };
-        let _ = unsafe { op.Unadvise(cookie) };
-        drop(dst_item);
-        drop(src_item);
-        drop(op);
-        perf.map_err(|e| FileOpError::Io(std::io::Error::other(e.to_string())))
+        Ok(UndoRecord::Created(vec![path.to_path_buf()]))
     }
 }
 
@@ -448,6 +670,11 @@ pub fn shell_execute(
     let verb_w = verb.map(to_wide);
     let file_w = os_to_wide(target.as_os_str());
     let args_w = args.map(to_wide);
+    let folder_w = target
+        .is_absolute()
+        .then(|| target.parent())
+        .flatten()
+        .map(|folder| os_to_wide(folder.as_os_str()));
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         hwnd: owner,
@@ -458,6 +685,9 @@ pub fn shell_execute(
         lpParameters: args_w
             .as_ref()
             .map_or(PCWSTR::null(), |a| PCWSTR(a.as_ptr())),
+        lpDirectory: folder_w
+            .as_ref()
+            .map_or(PCWSTR::null(), |f| PCWSTR(f.as_ptr())),
         nShow: SW_SHOWNORMAL.0,
         ..SHELLEXECUTEINFOW::default()
     };
