@@ -44,6 +44,7 @@ pub fn execute_power_action(action: PowerAction) -> Win32Result<()> {
             Ok(())
         }
         PowerAction::Sleep => {
+            enable_shutdown_privilege()?;
             let dll = to_wide("powrprof.dll");
             // SAFETY: Loads system `powrprof.dll` and invokes `SetSuspendState(0, 0, 0)`.
             unsafe {
@@ -55,7 +56,9 @@ pub fn execute_power_action(action: PowerAction) -> Win32Result<()> {
                         })?;
                 type SuspendFn = unsafe extern "system" fn(u8, u8, u8) -> u8;
                 let func: SuspendFn = std::mem::transmute(proc_addr);
-                let _ = func(0, 0, 0);
+                if func(0, 0, 0) == 0 {
+                    return Err(Win32Error::Windows(windows::core::Error::from_win32()));
+                }
             }
             Ok(())
         }

@@ -5,13 +5,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::POINT;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Controls::{
-    HTREEITEM, TVGN_CARET, TVGN_CHILD, TVIF_CHILDREN, TVIF_IMAGE, TVIF_SELECTEDIMAGE, TVIF_TEXT,
-    TVINSERTSTRUCTW, TVI_LAST, TVI_ROOT, TVM_DELETEITEM, TVM_GETNEXTITEM, TVM_INSERTITEMW,
-    TVM_SETBKCOLOR, TVM_SETIMAGELIST, TVM_SETTEXTCOLOR, TVSIL_NORMAL, TVS_HASBUTTONS, TVS_HASLINES,
-    TVS_LINESATROOT, TVS_SHOWSELALWAYS,
+    HTREEITEM, TVGN_CARET, TVGN_CHILD, TVGN_NEXT, TVHITTESTINFO, TVHT_ONITEM, TVIF_CHILDREN,
+    TVIF_IMAGE, TVIF_SELECTEDIMAGE, TVIF_TEXT, TVINSERTSTRUCTW, TVITEMW, TVI_FIRST, TVI_LAST,
+    TVI_ROOT, TVM_DELETEITEM, TVM_GETNEXTITEM, TVM_HITTEST, TVM_INSERTITEMW, TVM_SELECTITEM,
+    TVM_SETBKCOLOR, TVM_SETIMAGELIST, TVM_SETITEMW, TVM_SETTEXTCOLOR, TVSIL_NORMAL, TVS_HASBUTTONS,
+    TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
 };
+use windows::Win32::UI::WindowsAndMessaging::GetMessagePos;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, SendMessageW, HMENU, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_TABSTOP,
     WS_VISIBLE,
@@ -23,6 +27,9 @@ use crate::theme::{apply_control_theme, ThemeState};
 use crate::uia::set_accessible_name;
 use crate::window::{current_hinstance, to_wide};
 use crate::Win32Result;
+
+const MAX_PROBED_FOLDERS: usize = 512;
+const MAX_PROBED_ENTRIES: usize = 2_000;
 
 /// Semantic target attached to each node in the navigation tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +60,13 @@ pub struct NavTreeView {
     nodes: HashMap<isize, TreeNodeKind>,
     expanded: HashMap<isize, bool>,
     this_pc_item: Option<HTREEITEM>,
+    drives: Vec<DriveNode>,
+}
+
+struct DriveNode {
+    root: PathBuf,
+    label: String,
+    item: HTREEITEM,
 }
 
 impl NavTreeView {
@@ -108,6 +122,7 @@ impl NavTreeView {
             nodes: HashMap::new(),
             expanded: HashMap::new(),
             this_pc_item: None,
+            drives: Vec::new(),
         };
         tv.apply_theme(theme);
         let _ = set_accessible_name(hwnd, "Navigation pane");
@@ -158,6 +173,7 @@ impl NavTreeView {
         }
         self.nodes.clear();
         self.expanded.clear();
+        self.drives.clear();
 
         let folder_icon = icons.icon_index("", true, None, 0);
 
@@ -207,7 +223,7 @@ impl NavTreeView {
         let this_pc =
             self.insert_item(TVI_ROOT, "This PC", folder_icon, true, TreeNodeKind::ThisPc);
         self.this_pc_item = Some(this_pc);
-        self.populate_drives_under(this_pc, folder_icon);
+        self.sync_drives(this_pc, folder_icon);
 
         self.insert_item(
             TVI_ROOT,
@@ -251,28 +267,107 @@ impl NavTreeView {
             return;
         };
         let folder_icon = icons.icon_index("", true, None, 0);
-        loop {
-            // SAFETY: Queries first child of `this_pc`.
-            let child = unsafe {
-                SendMessageW(
-                    self.hwnd,
-                    TVM_GETNEXTITEM,
-                    WPARAM(TVGN_CHILD as usize),
-                    LPARAM(this_pc.0),
-                )
-            }
-            .0;
-            if child == 0 {
-                break;
-            }
-            self.nodes.remove(&child);
-            self.expanded.remove(&child);
-            // SAFETY: Deletes child item under `this_pc`.
-            unsafe {
-                let _ = SendMessageW(self.hwnd, TVM_DELETEITEM, WPARAM(0), LPARAM(child));
+        self.sync_drives(this_pc, folder_icon);
+    }
+
+    fn next_item(&self, relation: u32, item: HTREEITEM) -> HTREEITEM {
+        let found = unsafe {
+            SendMessageW(
+                self.hwnd,
+                TVM_GETNEXTITEM,
+                WPARAM(relation as usize),
+                LPARAM(item.0),
+            )
+        };
+        HTREEITEM(found.0)
+    }
+
+    fn remove_branch(&mut self, item: HTREEITEM) {
+        let mut pending = vec![item];
+        while let Some(current) = pending.pop() {
+            self.nodes.remove(&current.0);
+            self.expanded.remove(&current.0);
+            let mut child = self.next_item(TVGN_CHILD, current);
+            while child.0 != 0 {
+                pending.push(child);
+                child = self.next_item(TVGN_NEXT, child);
             }
         }
-        self.populate_drives_under(this_pc, folder_icon);
+        unsafe {
+            let _ = SendMessageW(self.hwnd, TVM_DELETEITEM, WPARAM(0), LPARAM(item.0));
+        }
+    }
+
+    /// Moves the selection to the closest node already shown for `path`, without expanding any.
+    pub fn select_path(&self, path: &Path) {
+        let caret = self.next_item(TVGN_CARET, HTREEITEM(0));
+        let depth_of = |kind: &TreeNodeKind| {
+            let node = match kind {
+                TreeNodeKind::Pinned(p)
+                | TreeNodeKind::KnownFolder(p)
+                | TreeNodeKind::Drive(p)
+                | TreeNodeKind::Directory(p) => p.as_path(),
+                TreeNodeKind::NetworkShare(share) => Path::new(share),
+                _ => return None,
+            };
+            is_same_or_inside(path, node).then(|| node.components().count())
+        };
+        let best = self
+            .nodes
+            .iter()
+            .filter_map(|(item, kind)| Some((depth_of(kind)?, *item == caret.0, *item)))
+            .max();
+        if let Some((_, false, item)) = best {
+            self.select_item(HTREEITEM(item));
+        }
+    }
+
+    /// Moves the selection to the first node whose kind equals `kind`.
+    pub fn select_kind(&self, kind: &TreeNodeKind) {
+        if self.selected_kind() == Some(kind) {
+            return;
+        }
+        if let Some((item, _)) = self.nodes.iter().find(|(_, node)| *node == kind) {
+            self.select_item(HTREEITEM(*item));
+        }
+    }
+
+    /// Returns the selected node when the mouse is on its icon or name.
+    #[must_use]
+    pub fn clicked_selection(&self) -> Option<&TreeNodeKind> {
+        let position = unsafe { GetMessagePos() };
+        let mut hit = TVHITTESTINFO {
+            pt: POINT {
+                x: i32::from(position as u16 as i16),
+                y: i32::from((position >> 16) as u16 as i16),
+            },
+            ..TVHITTESTINFO::default()
+        };
+        unsafe {
+            let _ = ScreenToClient(self.hwnd, &mut hit.pt);
+            let _ = SendMessageW(
+                self.hwnd,
+                TVM_HITTEST,
+                WPARAM(0),
+                LPARAM(std::ptr::from_mut(&mut hit) as isize),
+            );
+        }
+        let on_item = hit.flags.0 & TVHT_ONITEM.0 != 0;
+        let selected = self.next_item(TVGN_CARET, HTREEITEM(0));
+        (on_item && hit.hItem == selected)
+            .then(|| self.kind_of(selected))
+            .flatten()
+    }
+
+    fn select_item(&self, item: HTREEITEM) {
+        unsafe {
+            let _ = SendMessageW(
+                self.hwnd,
+                TVM_SELECTITEM,
+                WPARAM(TVGN_CARET as usize),
+                LPARAM(item.0),
+            );
+        }
     }
 
     /// Lazily expands a directory or drive node on `TVN_ITEMEXPANDINGW`.
@@ -290,28 +385,46 @@ impl NavTreeView {
             _ => return,
         };
 
-        self.expanded.insert(item.0, true);
         let folder_icon = icons.icon_index("", true, None, 0);
 
         let Ok(entries) = fs::read_dir(&path) else {
             return;
         };
+        self.expanded.insert(item.0, true);
         let mut subdirs: Vec<(String, PathBuf)> = entries
             .filter_map(Result::ok)
             .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
             .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
-            .take(512)
             .collect();
         subdirs.sort_by(|a, b| explorer_core::natural_cmp(&a.0, &b.0));
+        if subdirs.is_empty() {
+            self.mark_without_children(item);
+        }
 
-        for (name, subpath) in subdirs {
-            let has_child = has_any_subdir(&subpath);
+        for (index, (name, subpath)) in subdirs.into_iter().enumerate() {
+            let has_child = index >= MAX_PROBED_FOLDERS || has_any_subdir(&subpath);
             self.insert_item(
                 item,
                 &name,
                 folder_icon,
                 has_child,
                 TreeNodeKind::Directory(subpath),
+            );
+        }
+    }
+
+    fn mark_without_children(&self, item: HTREEITEM) {
+        let mut node = TVITEMW {
+            mask: TVIF_CHILDREN,
+            hItem: item,
+            ..TVITEMW::default()
+        };
+        unsafe {
+            let _ = SendMessageW(
+                self.hwnd,
+                TVM_SETITEMW,
+                WPARAM(0),
+                LPARAM(std::ptr::from_mut(&mut node) as isize),
             );
         }
     }
@@ -338,27 +451,44 @@ impl NavTreeView {
         self.nodes.get(&item.0)
     }
 
-    fn populate_drives_under(&mut self, parent: HTREEITEM, folder_icon: i32) {
-        for drive in enumerate_drives() {
-            let label = if drive.label.is_empty() {
-                format!(
-                    "Local Disk ({})",
-                    drive.root.to_string_lossy().trim_end_matches('\\')
-                )
-            } else {
-                format!(
-                    "{} ({})",
-                    drive.label,
-                    drive.root.to_string_lossy().trim_end_matches('\\')
-                )
+    fn sync_drives(&mut self, parent: HTREEITEM, folder_icon: i32) {
+        let current: Vec<(PathBuf, String)> = enumerate_drives()
+            .into_iter()
+            .map(|drive| {
+                let letter = drive.root.to_string_lossy();
+                let letter = letter.trim_end_matches('\\');
+                let label = if drive.label.is_empty() {
+                    format!("Local Disk ({letter})")
+                } else {
+                    format!("{} ({letter})", drive.label)
+                };
+                (drive.root, label)
+            })
+            .collect();
+        let known = std::mem::take(&mut self.drives);
+        let (kept, gone): (Vec<DriveNode>, Vec<DriveNode>) = known.into_iter().partition(|node| {
+            current
+                .iter()
+                .any(|(root, label)| *root == node.root && *label == node.label)
+        });
+        for node in gone {
+            self.remove_branch(node.item);
+        }
+        let mut previous = TVI_FIRST;
+        for (root, label) in current {
+            let item = match kept.iter().find(|node| node.root == root) {
+                Some(node) => node.item,
+                None => self.insert_item_after(
+                    parent,
+                    previous,
+                    &label,
+                    folder_icon,
+                    true,
+                    TreeNodeKind::Drive(root.clone()),
+                ),
             };
-            self.insert_item(
-                parent,
-                &label,
-                folder_icon,
-                true,
-                TreeNodeKind::Drive(drive.root),
-            );
+            previous = item;
+            self.drives.push(DriveNode { root, label, item });
         }
     }
 
@@ -370,10 +500,22 @@ impl NavTreeView {
         has_children: bool,
         kind: TreeNodeKind,
     ) -> HTREEITEM {
+        self.insert_item_after(parent, TVI_LAST, text, icon, has_children, kind)
+    }
+
+    fn insert_item_after(
+        &mut self,
+        parent: HTREEITEM,
+        after: HTREEITEM,
+        text: &str,
+        icon: i32,
+        has_children: bool,
+        kind: TreeNodeKind,
+    ) -> HTREEITEM {
         let mut wide = to_wide(text);
         let mut tvis = TVINSERTSTRUCTW {
             hParent: parent,
-            hInsertAfter: TVI_LAST,
+            hInsertAfter: after,
             ..TVINSERTSTRUCTW::default()
         };
         tvis.Anonymous.item.mask = TVIF_TEXT | TVIF_IMAGE | TVIF_SELECTEDIMAGE | TVIF_CHILDREN;
@@ -401,12 +543,57 @@ impl NavTreeView {
     }
 }
 
+fn is_same_or_inside(path: &Path, folder: &Path) -> bool {
+    let mut parts = path.components();
+    folder.components().all(|part| {
+        parts.next().is_some_and(|own| {
+            own.as_os_str().to_string_lossy().to_lowercase()
+                == part.as_os_str().to_string_lossy().to_lowercase()
+        })
+    })
+}
+
+/// Looks for a subfolder. When a folder holds too many files to check quickly, it is shown as
+/// expandable and corrected once the user expands it.
 fn has_any_subdir(dir: &Path) -> bool {
-    let Ok(mut rd) = fs::read_dir(dir) else {
+    let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
-    rd.by_ref()
-        .take(32)
-        .filter_map(Result::ok)
-        .any(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+    for (index, entry) in entries.enumerate() {
+        if index >= MAX_PROBED_ENTRIES {
+            return true;
+        }
+        if entry
+            .and_then(|e| e.file_type())
+            .is_ok_and(|kind| kind.is_dir())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subfolders_are_found_after_many_files_and_paths_match_by_component() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..100 {
+            fs::write(dir.path().join(format!("a{index}.txt")), b"").unwrap();
+        }
+        assert!(!has_any_subdir(dir.path()));
+        fs::create_dir(dir.path().join("zz")).unwrap();
+        assert!(has_any_subdir(dir.path()));
+
+        assert!(is_same_or_inside(
+            Path::new(r"C:\Users\Ana"),
+            Path::new(r"c:\users")
+        ));
+        assert!(!is_same_or_inside(
+            Path::new(r"C:\Users2"),
+            Path::new(r"C:\Users")
+        ));
+    }
 }

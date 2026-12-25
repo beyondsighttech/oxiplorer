@@ -16,7 +16,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowRect, SendMessageW,
+    CreateWindowExW, DefWindowProcW, GetWindowLongPtrW, GetWindowRect, SendMessageW,
     SetForegroundWindow, SetWindowLongPtrW, ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
     BS_DEFPUSHBUTTON, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, GWLP_USERDATA,
     HMENU, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_NCDESTROY,
@@ -256,7 +256,7 @@ fn settings_commit(state: &Rc<RefCell<SettingsDlgState>>) {
         s.hwnd
     };
     // SAFETY: Closes Settings modal dialog after capturing updated configuration.
-    let _ = unsafe { DestroyWindow(hwnd) };
+    crate::dialogs::close_dialog(hwnd);
 }
 
 fn clone_settings_state(hwnd: HWND) -> Option<Rc<RefCell<SettingsDlgState>>> {
@@ -311,7 +311,7 @@ unsafe extern "system" fn settings_dlg_proc(
                             s.done = true;
                         }
                         // SAFETY: Destroys modal Settings dialog on Cancel.
-                        let _ = unsafe { DestroyWindow(hwnd) };
+                        crate::dialogs::close_dialog(hwnd);
                     }
                     _ => {}
                 }
@@ -322,7 +322,7 @@ unsafe extern "system" fn settings_dlg_proc(
                     s.done = true;
                 }
                 // SAFETY: Destroys modal Settings dialog on Close.
-                let _ = unsafe { DestroyWindow(hwnd) };
+                crate::dialogs::close_dialog(hwnd);
                 return LRESULT(0);
             }
             _ => {}

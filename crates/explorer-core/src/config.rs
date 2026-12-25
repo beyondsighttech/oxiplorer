@@ -1,12 +1,18 @@
 //! Persistent JSON configuration for `rexplorer` (pins, preferences, Run MRU).
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::sort::SortSpec;
-use crate::CoreResult;
+use crate::{CoreError, CoreResult};
+
+const LOAD_ATTEMPTS: usize = 5;
+const LOAD_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Target launched by a pinned Start Menu or Taskbar item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,9 +109,22 @@ impl Default for AppConfig {
 
 impl AppConfig {
     /// Loads configuration from `path`, returning defaults when missing or invalid.
+    ///
+    /// An unreadable file is first copied next to the original so later saves cannot destroy it.
     #[must_use]
     pub fn load(path: &Path) -> Self {
-        Self::try_load(path).unwrap_or_default()
+        for _ in 0..LOAD_ATTEMPTS {
+            match Self::try_load(path) {
+                Ok(config) => return config,
+                Err(CoreError::Io(err)) if err.kind() == ErrorKind::NotFound => {
+                    return Self::default();
+                }
+                Err(CoreError::Io(err)) if err.kind() == ErrorKind::InvalidData => break,
+                Err(_) => thread::sleep(LOAD_RETRY_DELAY),
+            }
+        }
+        let _ = fs::copy(path, path.with_extension("backup.json"));
+        Self::default()
     }
 
     /// Unlike startup, a live refresh must keep the existing settings if reading fails.

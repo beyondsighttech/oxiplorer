@@ -3,18 +3,22 @@
 //! `Win+B`, `Win+D`, `Win+L`, `Win+Tab`, `Win+A`, `Win+N`, `Win+V`, `Alt+Tab`) 100% native.
 
 use std::cell::Cell;
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
     VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
-    LLKHF_INJECTED, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, GetMessageW, PeekMessageW, PostMessageW, PostThreadMessageW, SetWindowsHookExW,
+    UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, PM_NOREMOVE, WH_KEYBOARD_LL,
+    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
-use crate::Win32Result;
+use crate::{Win32Error, Win32Result};
 
 // Unassigned virtual key code sent on bare Win release to prevent stock Windows Start Menu
 // from opening alongside OxiPlorer's Start Menu (same technique used by Open-Shell / PowerToys).
@@ -28,36 +32,63 @@ thread_local! {
 }
 
 /// Active `WH_KEYBOARD_LL` hook guard; unhooks automatically on `Drop`.
+///
+/// The hook runs on its own thread. Windows waits for that thread on every key press, so it must
+/// never do anything else.
 pub struct WinKeyHook {
-    handle: HHOOK,
+    thread_id: u32,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl WinKeyHook {
-    /// Installs the bare-Windows-key hook on the current STA message-loop thread.
+    /// Installs the bare-Windows-key hook.
     ///
     /// Whenever the user taps and releases `Left Win` or `Right Win` without pressing any other
     /// key, posts `notify_msg` to `target_hwnd`. All `Win+*` combinations pass through untouched.
     pub fn install(target_hwnd: HWND, notify_msg: u32) -> Win32Result<Self> {
-        HOOK_TARGET_HWND.set(target_hwnd.0 as isize);
-        HOOK_NOTIFY_MSG.set(notify_msg);
-        WIN_DOWN_VK.set(0);
-        WIN_COMBO_USED.set(false);
-        // SAFETY: Global low-level keyboard hook dispatched on this thread's message pump.
-        let handle = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) }?;
-        Ok(Self { handle })
+        let target = target_hwnd.0 as isize;
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("oxiplorer-win-key".to_string())
+            .spawn(move || run_hook(target, notify_msg, &ready_tx))
+            .map_err(|err| Win32Error::Core(explorer_core::CoreError::Io(err)))?;
+        let thread_id = ready_rx.recv().unwrap_or_else(|_| {
+            Err(Win32Error::InvalidInput(
+                "the keyboard hook thread stopped".to_string(),
+            ))
+        })?;
+        Ok(Self {
+            thread_id,
+            worker: Some(worker),
+        })
     }
 }
 
 impl Drop for WinKeyHook {
     fn drop(&mut self) {
-        if !self.handle.0.is_null() {
-            // SAFETY: Matches `SetWindowsHookExW` above on the same thread.
-            let _ = unsafe { UnhookWindowsHookEx(self.handle) };
-            self.handle = HHOOK::default();
+        let asked = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        if let (Ok(()), Some(worker)) = (asked, self.worker.take()) {
+            let _ = worker.join();
         }
-        HOOK_TARGET_HWND.set(0);
-        WIN_DOWN_VK.set(0);
-        WIN_COMBO_USED.set(false);
+    }
+}
+
+fn run_hook(target: isize, notify_msg: u32, ready: &mpsc::Sender<Win32Result<u32>>) {
+    HOOK_TARGET_HWND.set(target);
+    HOOK_NOTIFY_MSG.set(notify_msg);
+    let mut msg = MSG::default();
+    unsafe {
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        let hook = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) {
+            Ok(hook) => hook,
+            Err(err) => {
+                let _ = ready.send(Err(Win32Error::Windows(err)));
+                return;
+            }
+        };
+        let _ = ready.send(Ok(GetCurrentThreadId()));
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
+        let _ = UnhookWindowsHookEx(hook);
     }
 }
 

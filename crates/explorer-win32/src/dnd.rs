@@ -1,5 +1,6 @@
 //! OLE COM `IDropTarget` implementation accepting `CF_HDROP` file drops onto Win32 windows.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 
 use windows::core::{implement, Result as CoreResult};
@@ -15,12 +16,16 @@ use windows::Win32::UI::Shell::HDROP;
 use crate::clipboard::extract_hdrop_paths;
 use crate::Win32Result;
 
-/// Callback invoked when files are dropped: `(paths, is_move)`.
-pub type DropCallback = Box<dyn Fn(Vec<PathBuf>, bool) + 'static>;
+/// Callback invoked when files are dropped: `(paths, is_move)`. Returns whether they were taken.
+pub type DropCallback = Box<dyn Fn(Vec<PathBuf>, bool) -> bool + 'static>;
+/// Callback that tells whether the window can receive files right now.
+pub type AcceptCallback = Box<dyn Fn() -> bool + 'static>;
 
 #[implement(IDropTarget)]
 struct FileDropTarget {
     on_drop: DropCallback,
+    can_accept: AcceptCallback,
+    has_files: Cell<bool>,
 }
 
 fn pick_effect(grf_key_state: MODIFIERKEYS_FLAGS, allowed: DROPEFFECT) -> DROPEFFECT {
@@ -60,7 +65,9 @@ impl IDropTarget_Impl for FileDropTarget_Impl {
         if let Some(obj) = pdataobj {
             let fmt = hdrop_format();
             // SAFETY: Read-only OLE format query.
-            if unsafe { obj.QueryGetData(&fmt) }.is_ok() && !pdweffect.is_null() {
+            let has_files = unsafe { obj.QueryGetData(&fmt) }.is_ok();
+            self.has_files.set(has_files);
+            if has_files && (self.can_accept)() && !pdweffect.is_null() {
                 // SAFETY: `pdweffect` is provided by OLE caller as non-null in/out pointer.
                 eff = pick_effect(grfkeystate, unsafe { *pdweffect });
             }
@@ -80,7 +87,13 @@ impl IDropTarget_Impl for FileDropTarget_Impl {
     ) -> CoreResult<()> {
         if !pdweffect.is_null() {
             // SAFETY: Valid caller-owned in/out parameter.
-            unsafe { *pdweffect = pick_effect(grfkeystate, *pdweffect) };
+            unsafe {
+                *pdweffect = if self.has_files.get() && (self.can_accept)() {
+                    pick_effect(grfkeystate, *pdweffect)
+                } else {
+                    DROPEFFECT_NONE
+                };
+            }
         }
         Ok(())
     }
@@ -103,6 +116,7 @@ impl IDropTarget_Impl for FileDropTarget_Impl {
             DROPEFFECT_COPY
         };
         let chosen = pick_effect(grfkeystate, allowed);
+        let mut taken = false;
         if let Some(obj) = pdataobj {
             let fmt = hdrop_format();
             // SAFETY: Acquires `STGMEDIUM` containing `CF_HDROP`, released unconditionally below.
@@ -111,17 +125,26 @@ impl IDropTarget_Impl for FileDropTarget_Impl {
                 let hglobal = unsafe { medium.u.hGlobal };
                 if !hglobal.0.is_null() {
                     let paths = extract_hdrop_paths(HDROP(hglobal.0));
-                    if !paths.is_empty() {
-                        (self.on_drop)(paths, chosen == DROPEFFECT_MOVE);
-                    }
+                    taken = !paths.is_empty()
+                        && chosen != DROPEFFECT_NONE
+                        && (self.can_accept)()
+                        && (self.on_drop)(paths, chosen == DROPEFFECT_MOVE);
                 }
                 // SAFETY: Releases OLE storage medium allocated by `GetData`.
                 unsafe { ReleaseStgMedium(&mut medium) };
             }
         }
         if !pdweffect.is_null() {
+            // The window moves files itself, so a move must not be reported: the source would
+            // otherwise delete the originals.
             // SAFETY: Reports performed drop effect back to drag source.
-            unsafe { *pdweffect = chosen };
+            unsafe {
+                *pdweffect = if taken && chosen == DROPEFFECT_COPY {
+                    DROPEFFECT_COPY
+                } else {
+                    DROPEFFECT_NONE
+                };
+            }
         }
         Ok(())
     }
@@ -130,8 +153,17 @@ impl IDropTarget_Impl for FileDropTarget_Impl {
 /// Registers an OLE COM `IDropTarget` accepting `CF_HDROP` drops on `hwnd`.
 ///
 /// Requires `ComStaGuard::init()` (`OleInitialize`) on the current thread.
-pub fn register_drop_target(hwnd: HWND, on_drop: DropCallback) -> Win32Result<()> {
-    let target: IDropTarget = FileDropTarget { on_drop }.into();
+pub fn register_drop_target(
+    hwnd: HWND,
+    on_drop: DropCallback,
+    can_accept: AcceptCallback,
+) -> Win32Result<()> {
+    let target: IDropTarget = FileDropTarget {
+        on_drop,
+        can_accept,
+        has_files: Cell::new(false),
+    }
+    .into();
     // SAFETY: `hwnd` is a valid window created on this OLE STA thread.
     unsafe { RegisterDragDrop(hwnd, &target) }?;
     Ok(())

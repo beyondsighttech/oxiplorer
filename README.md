@@ -13,8 +13,8 @@ Built directly on Win32, ComCtl32 v6, COM, Shell, DWM, Windows Hello, and UI Aut
 ### 1. Install (Recommended)
 Download **`OxiPlorer-Setup-0.2.1.exe`** from [GitHub Releases](https://github.com/beyondsighttech/oxiplorer/releases) and run it (no admin required).
 
-What Setup does automatically:
-- Registers OxiPlorer as your **per-user default File Explorer** (folders, drives, and `Win+E` — cleanly rolled back on uninstall).
+What Setup does:
+- **Default File Explorer** (*optional, unchecked by default*): registers OxiPlorer for your user account, so folders, drives, and `Win+E` open in it. Uninstalling rolls this back.
 - Cleans up any older `v0.1.0` / `v0.2.0` `Winlogon\Shell` override so Windows Taskbar, `Alt+Tab`, and `Win+B` stay native.
 - **Start Menu companion** (*checked by default*): launches OxiPlorer's Classic Start Menu at sign-in via `HKCU\...\CurrentVersion\Run`.
 
@@ -55,7 +55,7 @@ oxiplorer.exe --restore-windows-shell   # Roll back everything (including legacy
 - **Built-In Archives (no 7-Zip needed)**: Compress to `.zip` (optional AES-256 password), `.7z`, `.tar.zst`, `.tar.gz`, `.tar.xz`, `.tar.bz2`, `.tar`, or `.iso`. Extract `.zip`, `.7z`, `.rar`, `.iso`, `.tar.*`, and `.cab` with Zip-Slip, ADS, and reparse safety checks.
 - **Existing `.oxivault` Unlock**: Existing `.oxivault` files remain unlockable via Windows Hello or password without overwriting existing files. (Creating new `.oxivault` files is intentionally not in the UI.)
 - **Async FTP / FTPS / SFTP / WebDAV**: Open remote servers via **Tools → Connect FTP / SFTP / WebDAV Server...** or type `ftp://`, `ftps://`, `sftp://`, `dav://`, or `davs://` in the Address bar (`Alt+D`).
-- **Command Search & Quick Access**: `Ctrl+Shift+P` searches and runs any Explorer command; reopen closed tabs from **Go**; pin folders with `Ctrl+D`.
+- **Command Search & Quick Access**: `Ctrl+Shift+P` searches and runs any Explorer command; reopen closed tabs from **File**; pin folders with `Ctrl+D`.
 - **Verified Updates**: **Help → Check for Updates (GitHub)...** or `oxiplorer.exe --check-update` verifies installer size and SHA-256. Background checks are **off by default**.
 
 ---
@@ -74,7 +74,7 @@ oxiplorer.exe --restore-windows-shell   # Roll back everything (including legacy
 | `Alt+D` / `Ctrl+L` / `F4` | Focus Address bar |
 | `Ctrl+F` / `Ctrl+E` | Filter current folder (`Enter` searches subfolders too; `Escape` clears) |
 | `Alt+Left` / `Alt+Right` / `Alt+Up` / `Backspace` | Back / Forward / Up one folder |
-| `Enter` | Open item (or unlock `.oxivault`) |
+| `Enter` | Open item (or unlock `.oxivault`), or open the folder selected in the Navigation pane |
 | `F2` | Inline rename (selects name stem without extension) |
 | `F5` | Refresh folder |
 | `Shift+F10` / `Apps` (`Menu`) | Full classic context menu |
@@ -83,6 +83,7 @@ oxiplorer.exe --restore-windows-shell   # Roll back everything (including legacy
 | `Ctrl+A` / `Ctrl+Shift+N` | Select all / Create new folder |
 | `Delete` / `Shift+Delete` | Recycle Bin / Permanent delete (with confirmation) |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
+| `Escape` | While files are copied, moved, or deleted: stop the operation (asks first) |
 | `Ctrl+H` | Show / hide hidden files |
 
 ### Start Menu Companion (`--start-menu`)
@@ -91,7 +92,7 @@ oxiplorer.exe --restore-windows-shell   # Roll back everything (including legacy
 | `Win` (bare tap, optional) / `Alt+Shift+S` | Open / close OxiPlorer Start Menu |
 | `Down` / `Up` | Move between Search box and App list |
 | `Enter` | Launch selected app or activate focused button |
-| `Shift+F10` / `Apps` (`Menu`) | Open, Run as administrator, Open file location, Pin to Start |
+| `Shift+F10` / `Apps` (`Menu`) | Open, Run as administrator, Open file location, Pin to or unpin from Start |
 | `Escape` | Close Start Menu |
 | `Alt+Shift+Q` | Exit Start Menu companion |
 

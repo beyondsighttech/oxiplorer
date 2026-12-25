@@ -265,7 +265,10 @@ fn run_standalone_explorer(
     new_window: bool,
     synthetic_1m: bool,
 ) -> Result<()> {
-    let initial_loc = location.clone().map_or_else(
+    let make_absolute = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
+    let location = location.map(make_absolute);
+    let select = select.map(make_absolute);
+    let initial_loc = location.map_or_else(
         || {
             std::env::var_os("USERPROFILE")
                 .map(|h| Location::Path(PathBuf::from(h)))
@@ -278,7 +281,10 @@ fn run_standalone_explorer(
     // Single-instance IPC: forward path to running instance unless `--new-window` or `--synthetic-1m`.
     if !new_window && !synthetic_1m {
         let msg = IpcMessage::OpenPath {
-            path: location,
+            path: match &initial_loc {
+                Location::Path(path) => Some(path.clone()),
+                _ => None,
+            },
             select: select.clone(),
             new_window: false,
         };

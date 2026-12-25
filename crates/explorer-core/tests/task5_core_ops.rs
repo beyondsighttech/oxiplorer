@@ -7,7 +7,9 @@ use explorer_core::archive::{compress_to_zip, extract_zip};
 use explorer_core::cli::{is_virtual_clsid, parse_cli_args, CliCommand};
 use explorer_core::config::{AppConfig, AppTarget, PinnedApp, StartMenuStyle, ViewMode};
 use explorer_core::nav::{Location, TabManager};
-use explorer_core::ops::{FileOpBackend, StdFsOpBackend, UndoStack};
+use explorer_core::ops::{
+    FileOpBackend, FileOpOutcome, StdFsOpBackend, Transfer, UndoRecord, UndoStack,
+};
 use explorer_core::{SortColumn, SortDirection, SortSpec};
 
 #[test]
@@ -299,7 +301,7 @@ fn test_ops_and_undo_redo_roundtrip() {
     let rec = backend
         .copy(std::slice::from_ref(&file_a), &dest_dir)
         .expect("copy");
-    undo.push(rec);
+    undo.push(rec.record.unwrap());
     assert_eq!(fs::read(dest_dir.join("hello.txt")).unwrap(), b"world");
 
     let moved_dir = dir.path().join("moved");
@@ -307,7 +309,7 @@ fn test_ops_and_undo_redo_roundtrip() {
     let rec = backend
         .move_items(std::slice::from_ref(&file_a), &moved_dir)
         .expect("move");
-    undo.push(rec);
+    undo.push(rec.record.unwrap());
     assert!(!file_a.exists() && moved_dir.join("hello.txt").is_file());
 
     // Undo move -> file_a back
@@ -536,4 +538,246 @@ fn zip_extract_keeps_existing_files_untouched_and_avoids_partial_results() {
     })
     .is_err());
     assert!(!empty.join("first.txt").exists());
+}
+
+#[derive(Default)]
+struct FakeRecycleBin {
+    bin: PathBuf,
+    next: std::cell::Cell<usize>,
+}
+
+impl FileOpBackend for FakeRecycleBin {
+    fn copy(&self, sources: &[PathBuf], dest: &std::path::Path) -> FileOpOutcome<Transfer> {
+        StdFsOpBackend.copy(sources, dest)
+    }
+    fn move_items(&self, sources: &[PathBuf], dest: &std::path::Path) -> FileOpOutcome<Transfer> {
+        StdFsOpBackend.move_items(sources, dest)
+    }
+    fn relocate(&self, items: &[(PathBuf, PathBuf)]) -> FileOpOutcome<Transfer> {
+        StdFsOpBackend.relocate(items)
+    }
+    fn rename(&self, source: &std::path::Path, name: &str) -> FileOpOutcome<UndoRecord> {
+        StdFsOpBackend.rename(source, name)
+    }
+    fn delete_to_recycle(&self, sources: &[PathBuf]) -> FileOpOutcome<Transfer> {
+        let mut items = Vec::new();
+        for source in sources {
+            let id = self.next.replace(self.next.get() + 1);
+            fs::write(self.bin.join(format!("$I{id}")), b"meta")?;
+            let target = self.bin.join(format!("$R{id}"));
+            fs::rename(source, &target)?;
+            items.push((source.clone(), target));
+        }
+        Ok(Transfer {
+            completed: items.len(),
+            record: Some(UndoRecord::Recycled { items }),
+            cancelled: false,
+        })
+    }
+    fn delete_permanent(&self, sources: &[PathBuf]) -> FileOpOutcome<Transfer> {
+        StdFsOpBackend.delete_permanent(sources)
+    }
+    fn create_dir(&self, path: &std::path::Path) -> FileOpOutcome<UndoRecord> {
+        StdFsOpBackend.create_dir(path)
+    }
+    fn create_file(&self, path: &std::path::Path) -> FileOpOutcome<UndoRecord> {
+        StdFsOpBackend.create_file(path)
+    }
+}
+
+fn fake_recycle_bin(root: &std::path::Path) -> FakeRecycleBin {
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    FakeRecycleBin {
+        bin,
+        ..FakeRecycleBin::default()
+    }
+}
+
+#[test]
+fn deleting_many_items_is_one_undo_step_that_survives_repeated_undo_and_redo() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = fake_recycle_bin(dir.path());
+    let files: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"]
+        .iter()
+        .map(|name| dir.path().join(name))
+        .collect();
+    for file in &files {
+        fs::write(file, b"data").unwrap();
+    }
+    let mut stack = UndoStack::new();
+    let deleted = backend.delete_to_recycle(&files).unwrap();
+    stack.push(deleted.record.unwrap());
+    for _ in 0..3 {
+        stack.undo(&backend).unwrap();
+        assert!(files.iter().all(|file| file.is_file()));
+        assert_eq!(fs::read_dir(&backend.bin).unwrap().count(), 0);
+        stack.redo(&backend).unwrap();
+        assert!(files.iter().all(|file| !file.exists()));
+    }
+}
+
+#[test]
+fn undoing_a_new_file_keeps_what_was_written_into_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = fake_recycle_bin(dir.path());
+    let file = dir.path().join("notes.txt");
+    let mut stack = UndoStack::new();
+    stack.push(backend.create_file(&file).unwrap());
+    fs::write(&file, b"a day of work").unwrap();
+    stack.undo(&backend).unwrap();
+    assert!(!file.exists());
+    stack.redo(&backend).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"a day of work");
+}
+
+#[test]
+fn undoing_a_copy_never_removes_a_folder_that_was_already_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = fake_recycle_bin(dir.path());
+    let source = dir.path().join("photos");
+    let dest = dir.path().join("dest");
+    fs::create_dir_all(dest.join("photos")).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("new.jpg"), b"new").unwrap();
+    fs::write(dest.join("photos").join("old.jpg"), b"old").unwrap();
+    let mut stack = UndoStack::new();
+    stack.push(backend.copy(&[source], &dest).unwrap().record.unwrap());
+    assert!(!stack.can_undo());
+    assert!(dest.join("photos").join("old.jpg").is_file());
+}
+
+#[test]
+fn an_undo_whose_files_disappeared_does_not_block_older_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = fake_recycle_bin(dir.path());
+    let first = dir.path().join("first.txt");
+    let second = dir.path().join("second.txt");
+    let mut stack = UndoStack::new();
+    stack.push(backend.create_file(&first).unwrap());
+    stack.push(backend.create_file(&second).unwrap());
+    fs::remove_file(&second).unwrap();
+    assert!(stack.undo(&backend).is_err());
+    stack.undo(&backend).unwrap();
+    assert!(!first.exists());
+}
+
+#[test]
+fn archives_keep_unicode_names_and_original_dates() {
+    use explorer_core::{compress_archive, extract_archive, ArchiveFormat, CompressionLevel};
+    use std::time::{Duration, SystemTime};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("dosar șțăî");
+    let names = [
+        "ș.txt",
+        "日本.txt",
+        "😀.txt",
+        "é.txt",
+        "@types.txt",
+        "-x.txt",
+    ];
+    let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_752_580_800);
+    fs::create_dir_all(root.join("gol ț")).unwrap();
+    for name in names {
+        let path = root.join(name);
+        fs::write(&path, name).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+    let cancel = AtomicBool::new(false);
+    for format in ArchiveFormat::creatable_formats() {
+        for level in CompressionLevel::all() {
+            let ext = format.extension();
+            let archive = dir.path().join(format!("arhivă {level:?}.{ext}"));
+            let created = compress_archive(
+                std::slice::from_ref(&root),
+                &archive,
+                *format,
+                *level,
+                &cancel,
+                &mut |_, _| {},
+            );
+            if *format == ArchiveFormat::Iso {
+                assert!(created.is_ok() == archive.exists());
+                continue;
+            }
+            created.unwrap_or_else(|err| panic!("{format:?} {level:?}: {err}"));
+            let out = dir.path().join(format!("out {ext} {level:?}"));
+            extract_archive(&archive, &out, &cancel, &mut |_, _| {})
+                .unwrap_or_else(|err| panic!("{format:?} {level:?}: {err}"));
+            let restored = out.join("dosar șțăî");
+            assert!(restored.join("gol ț").is_dir(), "{format:?}");
+            for name in names {
+                let path = restored.join(name);
+                assert_eq!(fs::read(&path).unwrap(), name.as_bytes(), "{format:?}");
+                assert_eq!(
+                    fs::metadata(&path).unwrap().modified().unwrap(),
+                    modified,
+                    "{format:?}"
+                );
+            }
+        }
+    }
+}
+
+fn tar_header(name: &[u8], kind: u8, link: &[u8], size: usize) -> Vec<u8> {
+    let mut block = vec![0u8; 512];
+    block[..name.len()].copy_from_slice(name);
+    block[100..107].copy_from_slice(b"0000644");
+    block[124..135].copy_from_slice(format!("{size:011o}").as_bytes());
+    block[136..147].copy_from_slice(b"00000000001");
+    block[156] = kind;
+    block[157..157 + link.len()].copy_from_slice(link);
+    block[257..265].copy_from_slice(b"ustar\x0000");
+    block[148..156].fill(b' ');
+    let sum: u32 = block.iter().map(|b| u32::from(*b)).sum();
+    block[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+    block
+}
+
+#[test]
+fn tar_links_and_escaping_names_are_rejected_and_raw_utf8_names_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = AtomicBool::new(false);
+    let build = |headers: Vec<Vec<u8>>| {
+        let archive = dir.path().join("test.tar");
+        let mut bytes = headers.concat();
+        bytes.resize(bytes.len() + 1024, 0);
+        fs::write(&archive, bytes).unwrap();
+        archive
+    };
+    let cases: [(&[u8], u8, &[u8]); 5] = [
+        (b"link", b'2', b"C:\\Windows"),
+        (b"hard", b'1', b"other"),
+        (b"../escape.txt", b'0', b""),
+        (b"/rooted.txt", b'0', b""),
+        (b"file.txt:stream", b'0', b""),
+    ];
+    for (name, kind, link) in cases {
+        let archive = build(vec![
+            tar_header(b"fine.txt", b'0', b"", 0),
+            tar_header(name, kind, link, 0),
+        ]);
+        let out = dir.path().join("rejected");
+        let result = explorer_core::extract_archive(&archive, &out, &cancel, &mut |_, _| {});
+        assert!(result.is_err(), "{}", String::from_utf8_lossy(name));
+        assert!(!out.join("fine.txt").exists());
+    }
+    assert!(!dir.path().join("escape.txt").exists());
+    let archive = build(vec![tar_header("poză ș.txt".as_bytes(), b'0', b"", 0)]);
+    let out = dir.path().join("accepted");
+    explorer_core::extract_archive(&archive, &out, &cancel, &mut |_, _| {}).unwrap();
+    assert!(out.join("poză ș.txt").is_file());
+}
+
+#[test]
+fn unreadable_settings_are_backed_up_before_defaults_replace_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    fs::write(&path, b"{ broken").unwrap();
+    assert_eq!(AppConfig::load(&path), AppConfig::default());
+    AppConfig::default().save(&path).unwrap();
+    let backup = dir.path().join("config.backup.json");
+    assert_eq!(fs::read(backup).unwrap(), b"{ broken");
 }

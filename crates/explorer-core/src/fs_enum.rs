@@ -24,7 +24,7 @@ use windows::Win32::Storage::FileSystem::{
     FindNextFileW, FIND_FIRST_EX_FLAGS, FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
 };
 
-use crate::model::FILE_ATTRIBUTE_DIRECTORY;
+use crate::model::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
 
 /// Number of entries emitted in the very first batch for instant UI response.
 pub const FIRST_BATCH_SIZE: usize = 512;
@@ -32,6 +32,7 @@ pub const FIRST_BATCH_SIZE: usize = 512;
 pub const SUBSEQUENT_BATCH_SIZE: usize = 8_192;
 /// Entry cadence for cooperative generation cancellation checks.
 const CANCEL_CHECK_INTERVAL: usize = 256;
+const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
 
 /// Lock-free monotonic generation counter shared between the UI and background workers
 /// to cancel stale directory scans and recursive searches immediately on navigation.
@@ -78,6 +79,8 @@ pub struct EnumEntry {
     pub created_ft: u64,
     /// Raw Win32 `FILE_ATTRIBUTE_*` bitmask.
     pub attributes: u32,
+    /// Whether the entry redirects to another path (symlink, junction or mount point).
+    pub is_link: bool,
 }
 
 /// Streaming event produced by [`spawn_directory_enum`].
@@ -358,6 +361,8 @@ fn entry_from_find_data(data: &WIN32_FIND_DATAW) -> Option<EnumEntry> {
         modified_ft,
         created_ft,
         attributes,
+        is_link: (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            && (data.dwReserved0 & REPARSE_TAG_NAME_SURROGATE) != 0,
     })
 }
 

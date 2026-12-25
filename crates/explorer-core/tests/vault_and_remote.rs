@@ -309,3 +309,36 @@ fn remote_ipv6_xml_entities_and_input_validation() {
     bad_pass.password = Some("pw\nurl = https://example.invalid".to_string());
     assert!(explorer_core::list_remote_directory(&bad_pass).is_err());
 }
+
+#[test]
+fn remote_addresses_decode_escapes_and_survive_a_round_trip() {
+    let url =
+        explorer_core::parse_remote_url("ftp://ana%40firma:p%3Aw@host/My%20Docs/100%25").unwrap();
+    assert_eq!(url.username.as_deref(), Some("ana@firma"));
+    assert_eq!(url.password.as_deref(), Some("p:w"));
+    assert_eq!(url.remote_path, "/My Docs/100%");
+    let mut again = explorer_core::parse_remote_url(&url.display_url()).unwrap();
+    assert!(again.password.is_none());
+    again.password = url.password.clone();
+    assert_eq!(again, url);
+}
+
+#[test]
+fn names_sent_by_a_server_cannot_leave_the_download_folder() {
+    let folder = Path::new(r"C:\Downloads");
+    for name in [
+        r"..\..\evil.exe",
+        r"C:\Windows\evil.exe",
+        r"\\server\share\x",
+        "../evil",
+        "..",
+        "a:b",
+        ".. ",
+        "",
+    ] {
+        let target = folder.join(explorer_core::local_file_name(name));
+        assert_eq!(target.parent(), Some(folder), "{name}");
+        assert_eq!(target.components().count(), 4, "{name}");
+    }
+    assert_eq!(explorer_core::local_file_name("poză ș.jpg"), "poză ș.jpg");
+}

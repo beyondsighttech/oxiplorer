@@ -16,7 +16,7 @@ use explorer_win32::shell_hooks::{primary_work_area, stock_taskbar_rect};
 use explorer_win32::shell_ops::shell_execute;
 use explorer_win32::theme::{apply_control_theme, apply_window_theme, detect_theme, ThemeState};
 use explorer_win32::uia::{set_accessible_name, UiaAnnouncer};
-use explorer_win32::uwp::activate_uwp_app;
+use explorer_win32::uwp::launch_app_by_id;
 use explorer_win32::window::{
     create_ui_font, current_hinstance, delete_font, from_wide, register_window_class, scale_dpi,
     to_wide, window_dpi,
@@ -511,6 +511,14 @@ impl StartMenuWindow {
         self.displayed = entries;
     }
 
+    fn select_entry(&self, name: &str) {
+        if let Some(index) = self.displayed.iter().position(|e| e.display_name == name) {
+            unsafe {
+                let _ = SendMessageW(self.results_list, LB_SETCURSEL, WPARAM(index), LPARAM(0));
+            }
+        }
+    }
+
     fn selected_entry(&self) -> Option<&AppEntry> {
         // SAFETY: Queries current ListBox selection index.
         let sel = unsafe { SendMessageW(self.results_list, LB_GETCURSEL, WPARAM(0), LPARAM(0)) }.0;
@@ -671,7 +679,7 @@ fn launch_selected_and_close(state_rc: &Rc<RefCell<StartMenuWindow>>, as_admin: 
             let verb = as_admin.then_some("runas");
             shell_execute(hwnd, &path, verb, None)
         }
-        AppTarget::UwpAumid(aumid) => activate_uwp_app(&aumid).map(|_| ()),
+        AppTarget::UwpAumid(aumid) => launch_app_by_id(hwnd, &aumid),
     };
     if let Err(err) = res {
         UiaAnnouncer::announce(
@@ -718,11 +726,21 @@ fn show_item_context_menu_modal(state_rc: &Rc<RefCell<StartMenuWindow>>, from_ke
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
         return;
     };
+    let pinned = config
+        .borrow()
+        .start_pins
+        .iter()
+        .any(|p| p.name == entry.display_name);
+    let pin_label = if pinned {
+        "Unpin from &Start"
+    } else {
+        "Pin to &Start"
+    };
     for (id, label) in [
         (1usize, "&Open"),
         (2, "Run as &administrator"),
         (3, "Open file &location"),
-        (4, "Pin to &Start"),
+        (4, pin_label),
     ] {
         let w = to_wide(label);
         // SAFETY: Appends menu item to owned popup menu.
@@ -764,22 +782,38 @@ fn show_item_context_menu_modal(state_rc: &Rc<RefCell<StartMenuWindow>>, from_ke
         }
         4 => {
             let mut updated = config.borrow().clone();
-            if !updated
-                .start_pins
-                .iter()
-                .any(|p| p.name == entry.display_name)
-            {
+            let name = entry.display_name;
+            if pinned {
+                updated.start_pins.retain(|p| p.name != name);
+            } else {
                 updated.start_pins.push(PinnedApp {
-                    name: entry.display_name,
+                    name: name.clone(),
                     target: entry.target,
                 });
-                if crate::preferences::save(hwnd, &updated) {
-                    *config.borrow_mut() = updated;
-                    UiaAnnouncer::announce(hwnd, "Pinned to Start");
+            }
+            if crate::preferences::save(hwnd, &updated) {
+                *config.borrow_mut() = updated;
+                if let Ok(mut m) = state_rc.try_borrow_mut() {
+                    m.refresh_results();
+                    m.select_entry(&name);
                 }
+                UiaAnnouncer::announce(
+                    hwnd,
+                    if pinned {
+                        "Unpinned from Start"
+                    } else {
+                        "Pinned to Start"
+                    },
+                );
             }
         }
         _ => {}
+    }
+}
+
+fn run_power_action(hwnd: HWND, action: PowerAction) {
+    if let Err(err) = execute_power_action(action) {
+        UiaAnnouncer::announce(hwnd, &format!("Windows refused the request. {err}"));
     }
 }
 
@@ -821,19 +855,19 @@ fn show_power_menu_modal(state_rc: &Rc<RefCell<StartMenuWindow>>, hwnd: HWND) {
     };
     match cmd {
         1 => {
-            let _ = execute_power_action(PowerAction::Lock);
+            run_power_action(hwnd, PowerAction::Lock);
         }
         2 if confirm_destructive_action(hwnd, "Sign Out", "Sign out now?") => {
-            let _ = execute_power_action(PowerAction::SignOut);
+            run_power_action(hwnd, PowerAction::SignOut);
         }
         3 => {
-            let _ = execute_power_action(PowerAction::Sleep);
+            run_power_action(hwnd, PowerAction::Sleep);
         }
         4 if confirm_destructive_action(hwnd, "Restart", "Restart Windows now?") => {
-            let _ = execute_power_action(PowerAction::Restart);
+            run_power_action(hwnd, PowerAction::Restart);
         }
         5 if confirm_destructive_action(hwnd, "Shut Down", "Shut down Windows now?") => {
-            let _ = execute_power_action(PowerAction::Shutdown);
+            run_power_action(hwnd, PowerAction::Shutdown);
         }
         _ => {}
     }
@@ -962,7 +996,7 @@ unsafe extern "system" fn start_menu_proc(
                             m.in_modal = true;
                         }
                         if confirm_destructive_action(hwnd, "Shut Down", "Shut down Windows now?") {
-                            let _ = execute_power_action(PowerAction::Shutdown);
+                            run_power_action(hwnd, PowerAction::Shutdown);
                         }
                         if let Ok(mut m) = state_rc.try_borrow_mut() {
                             m.in_modal = false;

@@ -2,8 +2,8 @@
 //!
 //! Traverses subdirectories using `rayon`'s work-stealing pool and the shared
 //! `FindFirstFileExW` enumerator from [`crate::fs_enum`], evaluating each entry with
-//! [`FilterQuery::matches`] while never recursing into directory reparse points
-//! (junctions, symlinks, or volume mount points).
+//! [`FilterQuery::matches`] while never recursing into junctions, symlinks,
+//! or volume mount points. Cloud folders such as OneDrive are searched normally.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,7 +16,7 @@ use crate::filter::FilterQuery;
 use crate::fs_enum::{scan_directory_entries, EnumEntry, GenerationCounter, ScanControl};
 use crate::model::{
     compute_ext_offset, EntryRef, FileFlags, FileMeta, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, NO_EXT_OFFSET,
+    FILE_ATTRIBUTE_HIDDEN, NO_EXT_OFFSET,
 };
 
 /// Number of matching hits buffered per worker before streaming a [`SearchEvent::Hits`] batch.
@@ -184,9 +184,8 @@ fn walk_subtree<'scope>(
             }
 
             let is_dir = (entry.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-            let is_reparse = (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
             let matched = entry_matches_query(&ctx.query, &entry);
-            let should_recurse = is_dir && !is_reparse;
+            let should_recurse = is_dir && !entry.is_link;
 
             if matched || should_recurse {
                 let rel_path = join_rel_path(&cur_rel, &entry.name);
@@ -251,7 +250,7 @@ fn walk_subtree<'scope>(
 ///
 /// Streams matching [`SearchEvent::Hits`] batches as they are discovered across `rayon`
 /// workers, skipping hidden entries when `show_hidden` is `false` and never descending into
-/// directory reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`) to avoid junction/symlink loops.
+/// junctions, symlinks or mount points to avoid loops.
 /// Terminates promptly when `counter.current() != gen` or when the receiver disconnects.
 pub fn spawn_recursive_search(
     root: PathBuf,

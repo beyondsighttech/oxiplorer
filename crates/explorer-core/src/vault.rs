@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+use crate::archive::{zip_entry_modified, zip_time};
 use crate::{CoreError, CoreResult};
 
 const VAULT_MAGIC: &[u8; 8] = b"OXIVAULT";
@@ -339,7 +340,9 @@ fn pack_source_to_zip_bytes(source: &Path) -> CoreResult<Vec<u8>> {
             .compression_method(CompressionMethod::Deflated)
             .compression_level(Some(6));
         for (disk_path, rel) in &plan {
-            if disk_path.is_dir() {
+            let metadata = fs::metadata(disk_path)?;
+            let opts = zip_time(&metadata).map_or(opts, |time| opts.last_modified_time(time));
+            if metadata.is_dir() {
                 let dir_entry = if rel.ends_with('/') {
                     rel.clone()
                 } else {
@@ -483,6 +486,9 @@ fn unpack_zip_bytes(bytes: &[u8], dest_dir: &Path) -> CoreResult<PathBuf> {
                 .unwrap_or(dest_dir);
             let mut tmp = NamedTempFile::new_in(parent)?;
             io::copy(&mut entry, tmp.as_file_mut())?;
+            if let Some(time) = zip_entry_modified(&entry) {
+                let _ = tmp.as_file().set_modified(time);
+            }
             staged.push((tmp.into_temp_path(), out_path));
         }
     }

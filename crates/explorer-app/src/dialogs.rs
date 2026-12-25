@@ -20,21 +20,23 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, GetKeyState, SetFocus, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
+    EnableWindow, GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VK_ESCAPE, VK_RETURN, VK_SHIFT,
+    VK_TAB,
 };
 use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetNextDlgTabItem, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    IsChild, IsWindow, MessageBoxW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, TranslateMessage, BM_CLICK, BM_GETCHECK, BM_SETCHECK,
-    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
-    CB_SETCURSEL, ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA, HMENU, IDYES, MB_DEFBUTTON2,
-    MB_ICONWARNING, MB_YESNO, MSG, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_COMMAND, WM_KEYDOWN, WM_NCDESTROY, WM_SETFOCUS, WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CONTROLPARENT, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GetNextDlgTabItem, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, IsChild, IsWindow, IsWindowVisible, MessageBoxW, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, BM_CLICK,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST,
+    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA, GW_CHILD,
+    GW_HWNDNEXT, GW_OWNER, HMENU, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MSG,
+    SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_KEYDOWN, WM_NCDESTROY,
+    WM_SETFOCUS, WM_SETFONT, WM_SYSCHAR, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT,
+    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use zeroize::Zeroizing;
 
@@ -403,7 +405,7 @@ fn compress_commit(state: &Rc<RefCell<CompressDlgState>>) {
         s.done = true;
     }
     // SAFETY: Closes modal dialog after capturing result.
-    let _ = unsafe { DestroyWindow(hwnd) };
+    close_dialog(hwnd);
 }
 
 fn clone_compress_state(hwnd: HWND) -> Option<Rc<RefCell<CompressDlgState>>> {
@@ -490,7 +492,7 @@ unsafe extern "system" fn compress_dlg_proc(
                             s.done = true;
                         }
                         // SAFETY: Destroys modal dialog on Cancel.
-                        let _ = unsafe { DestroyWindow(hwnd) };
+                        close_dialog(hwnd);
                     }
                     _ => {}
                 }
@@ -501,7 +503,7 @@ unsafe extern "system" fn compress_dlg_proc(
                     s.done = true;
                 }
                 // SAFETY: Destroys modal dialog on Close.
-                let _ = unsafe { DestroyWindow(hwnd) };
+                close_dialog(hwnd);
                 return LRESULT(0);
             }
             _ => {}
@@ -563,9 +565,8 @@ pub fn show_extract_dialog(owner: HWND, archive_path: &Path) -> Option<ExtractDi
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| archive_path.display().to_string());
-    let fmt_label = detect_archive_format(archive_path)
-        .map(ArchiveFormat::display_name)
-        .unwrap_or("Archive");
+    let format = detect_archive_format(archive_path);
+    let fmt_label = format.map(ArchiveFormat::display_name).unwrap_or("Archive");
     let info = format!("Archive: {file_name} ({fmt_label})");
     create_label(hwnd, &info, (pad, cy, inner_w, row_h), font);
     cy += row_h + scale_dpi(6, dpi);
@@ -608,7 +609,7 @@ pub fn show_extract_dialog(owner: HWND, archive_path: &Path) -> Option<ExtractDi
     let pw_lbl_w = scale_dpi(135, dpi);
     create_label(
         hwnd,
-        "&Password (if locked):",
+        "&Password (ZIP only):",
         (pad, cy + 4, pw_lbl_w, row_h),
         font,
     );
@@ -620,6 +621,9 @@ pub fn show_extract_dialog(owner: HWND, archive_path: &Path) -> Option<ExtractDi
         &theme,
         font,
     )?;
+    if format != Some(ArchiveFormat::Zip) {
+        let _ = unsafe { EnableWindow(pass_edit, false) };
+    }
     cy += row_h + scale_dpi(10, dpi);
 
     let btn_cls = to_wide("BUTTON");
@@ -731,7 +735,7 @@ fn extract_commit(state: &Rc<RefCell<ExtractDlgState>>) {
         s.done = true;
     }
     // SAFETY: Destroys modal dialog after capturing result.
-    let _ = unsafe { DestroyWindow(hwnd) };
+    close_dialog(hwnd);
 }
 
 fn clone_extract_state(hwnd: HWND) -> Option<Rc<RefCell<ExtractDlgState>>> {
@@ -797,7 +801,7 @@ unsafe extern "system" fn extract_dlg_proc(
                             s.done = true;
                         }
                         // SAFETY: Destroys modal dialog on Cancel.
-                        let _ = unsafe { DestroyWindow(hwnd) };
+                        close_dialog(hwnd);
                     }
                     _ => {}
                 }
@@ -808,7 +812,7 @@ unsafe extern "system" fn extract_dlg_proc(
                     s.done = true;
                 }
                 // SAFETY: Destroys modal dialog on Close.
-                let _ = unsafe { DestroyWindow(hwnd) };
+                close_dialog(hwnd);
                 return LRESULT(0);
             }
             _ => {}
@@ -846,6 +850,60 @@ fn is_push_button(hwnd: HWND) -> bool {
     style == BS_PUSHBUTTON || style == BS_DEFPUSHBUTTON
 }
 
+/// Closes a dialog after giving its owner back to the user. In the opposite order Windows would
+/// activate another program for a moment, and a screen reader would announce it.
+pub(crate) fn close_dialog(dlg: HWND) {
+    unsafe {
+        if let Ok(owner) = GetWindow(dlg, GW_OWNER) {
+            let _ = EnableWindow(owner, true);
+        }
+        let _ = DestroyWindow(dlg);
+    }
+}
+
+fn mnemonic_of(hwnd: HWND) -> Option<char> {
+    let text = read_edit_text(hwnd);
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '&' {
+            match chars.next() {
+                Some('&') => {}
+                other => return other.and_then(|c| c.to_lowercase().next()),
+            }
+        }
+    }
+    None
+}
+
+/// Runs the control whose label underlines `pressed`, as Windows dialogs do for Alt+letter.
+fn activate_mnemonic(dlg: HWND, pressed: char) -> bool {
+    let pressed = pressed.to_lowercase().next();
+    let usable =
+        |hwnd: HWND| unsafe { IsWindowVisible(hwnd).as_bool() && IsWindowEnabled(hwnd).as_bool() };
+    let mut child = unsafe { GetWindow(dlg, GW_CHILD) }.ok();
+    while let Some(hwnd) = child {
+        let is_button = class_is(hwnd, "Button");
+        let labelled = is_button || class_is(hwnd, "Static");
+        if labelled && usable(hwnd) && mnemonic_of(hwnd) == pressed && pressed.is_some() {
+            if is_button {
+                unsafe {
+                    let _ = SetFocus(hwnd);
+                    let _ = SendMessageW(hwnd, BM_CLICK, WPARAM(0), LPARAM(0));
+                }
+                return true;
+            }
+            if let Ok(target) = unsafe { GetWindow(hwnd, GW_HWNDNEXT) } {
+                if usable(target) {
+                    let _ = unsafe { SetFocus(target) };
+                }
+            }
+            return true;
+        }
+        child = unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.ok();
+    }
+    false
+}
+
 pub(crate) fn run_modal_loop<F, C>(owner: HWND, dlg: HWND, is_done: F, on_enter: C)
 where
     F: Fn() -> bool,
@@ -862,12 +920,18 @@ where
         if got.0 <= 0 {
             // SAFETY: Propagate WM_QUIT to the outer message loop after tearing down the dialog.
             unsafe {
-                let _ = DestroyWindow(dlg);
+                close_dialog(dlg);
                 if got.0 == 0 {
                     windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(msg.wParam.0 as i32);
                 }
             }
             break;
+        }
+        if msg.message == WM_SYSCHAR
+            && (msg.hwnd == dlg || unsafe { IsChild(dlg, msg.hwnd) }.as_bool())
+            && char::from_u32(msg.wParam.0 as u32).is_some_and(|c| activate_mnemonic(dlg, c))
+        {
+            continue;
         }
         if msg.message == WM_KEYDOWN
             && (msg.hwnd == dlg || unsafe { IsChild(dlg, msg.hwnd) }.as_bool())
@@ -885,7 +949,7 @@ where
             }
             if vk == VK_ESCAPE.0 {
                 // SAFETY: Closes modal dialog on Escape.
-                let _ = unsafe { DestroyWindow(dlg) };
+                close_dialog(dlg);
                 continue;
             }
             if vk == VK_TAB.0 {
@@ -1288,7 +1352,7 @@ fn pass_prompt_commit(state: &Rc<RefCell<PassPromptState>>) {
         s.done = true;
     }
     // SAFETY: Destroys modal dialog.
-    let _ = unsafe { DestroyWindow(hwnd) };
+    close_dialog(hwnd);
 }
 
 fn clone_pass_prompt_state(hwnd: HWND) -> Option<Rc<RefCell<PassPromptState>>> {
@@ -1342,7 +1406,7 @@ unsafe extern "system" fn pass_prompt_dlg_proc(
                             s.done = true;
                         }
                         // SAFETY: Destroys modal dialog.
-                        let _ = unsafe { DestroyWindow(hwnd) };
+                        close_dialog(hwnd);
                     }
                     _ => {}
                 }
@@ -1353,7 +1417,7 @@ unsafe extern "system" fn pass_prompt_dlg_proc(
                     s.done = true;
                 }
                 // SAFETY: Destroys modal dialog.
-                let _ = unsafe { DestroyWindow(hwnd) };
+                close_dialog(hwnd);
                 return LRESULT(0);
             }
             _ => {}
@@ -1618,7 +1682,7 @@ fn remote_connect_commit(state: &Rc<RefCell<RemoteConnectState>>) {
         s.done = true;
     }
     // SAFETY: Destroys modal dialog.
-    let _ = unsafe { DestroyWindow(hwnd) };
+    close_dialog(hwnd);
 }
 
 fn clone_remote_connect_state(hwnd: HWND) -> Option<Rc<RefCell<RemoteConnectState>>> {
@@ -1689,7 +1753,7 @@ unsafe extern "system" fn remote_connect_dlg_proc(
                             s.done = true;
                         }
                         // SAFETY: Destroys modal dialog.
-                        let _ = unsafe { DestroyWindow(hwnd) };
+                        close_dialog(hwnd);
                     }
                     _ => {}
                 }
@@ -1700,7 +1764,7 @@ unsafe extern "system" fn remote_connect_dlg_proc(
                     s.done = true;
                 }
                 // SAFETY: Destroys modal dialog.
-                let _ = unsafe { DestroyWindow(hwnd) };
+                close_dialog(hwnd);
                 return LRESULT(0);
             }
             _ => {}

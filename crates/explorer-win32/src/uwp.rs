@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use explorer_core::{AppEntry, AppTarget};
 use windows::core::{Interface, GUID, PCWSTR};
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_LOCAL_SERVER};
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::Shell::{
@@ -25,6 +25,7 @@ const PKEY_ITEM_NAME_DISPLAY: PROPERTYKEY = PROPERTYKEY {
     pid: 10,
 };
 
+use crate::shell_ops::shell_execute;
 use crate::window::to_wide;
 use crate::Win32Result;
 
@@ -82,6 +83,17 @@ pub fn enumerate_uwp_apps() -> Vec<AppEntry> {
         });
     }
     apps
+}
+
+/// Launches an application listed in the Apps folder, whether it is packaged or a desktop program.
+pub fn launch_app_by_id(owner: HWND, app_id: &str) -> Win32Result<()> {
+    match activate_uwp_app(app_id) {
+        Ok(_) => Ok(()),
+        Err(_) => {
+            let target = format!(r"shell:AppsFolder\{app_id}");
+            shell_execute(owner, Path::new(&target), None, None)
+        }
+    }
 }
 
 /// Launches a packaged UWP/MSIX application by AUMID via `IApplicationActivationManager`.
