@@ -6,12 +6,15 @@
 //!   unlocked only after interactive Windows Hello / PIN / Windows Password verification.
 
 use std::fs::{self, File};
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Seek, Write};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
+use tempfile::NamedTempFile;
+use zeroize::Zeroizing;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -25,6 +28,8 @@ const MODE_WINDOWS_PIN: u8 = 0x02;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 const KEY_LEN: usize = 32;
+const TAG_LEN: usize = 16;
+const MAX_WRAPPED_LEN: usize = 1024 * 1024;
 
 /// Protection mode recorded in a `.oxivault` file header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,29 +83,10 @@ pub fn lock_to_vault(source: &Path, password: &str, remove_original: bool) -> Co
     if password.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "password cannot be empty").into());
     }
-    let payload = pack_source_to_zip_bytes(source)?;
-
     let mut salt = [0u8; SALT_LEN];
-    let mut nonce_bytes = [0u8; NONCE_LEN];
     fill_random(&mut salt)?;
-    fill_random(&mut nonce_bytes)?;
-
-    let key = derive_key_argon2id(password.as_bytes(), &salt)?;
-    let ciphertext = encrypt_aes256_gcm(&key, &nonce_bytes, &payload)?;
-
-    let vault_path = vault_output_path(source)?;
-    let mut out = File::create(&vault_path)?;
-    out.write_all(VAULT_MAGIC)?;
-    out.write_all(&[VAULT_VERSION, MODE_PASSWORD])?;
-    out.write_all(&salt)?;
-    out.write_all(&nonce_bytes)?;
-    out.write_all(&ciphertext)?;
-    out.sync_all()?;
-
-    if remove_original {
-        remove_source_path(source)?;
-    }
-    Ok(vault_path)
+    let key = Zeroizing::new(derive_key_argon2id(password.as_bytes(), &salt)?);
+    write_vault(source, &key, MODE_PASSWORD, &salt, remove_original)
 }
 
 /// Encrypts a file or folder into `<source>.oxivault` using a caller-supplied 256-bit key
@@ -111,23 +97,78 @@ pub fn lock_to_vault_with_wrapped_key(
     wrapped_key: &[u8],
     remove_original: bool,
 ) -> CoreResult<PathBuf> {
-    let payload = pack_source_to_zip_bytes(source)?;
-    let mut nonce_bytes = [0u8; NONCE_LEN];
-    fill_random(&mut nonce_bytes)?;
-    let ciphertext = encrypt_aes256_gcm(raw_key, &nonce_bytes, &payload)?;
+    if wrapped_key.is_empty() || wrapped_key.len() > MAX_WRAPPED_LEN {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid wrapped key length").into(),
+        );
+    }
+    write_vault(
+        source,
+        raw_key,
+        MODE_WINDOWS_PIN,
+        wrapped_key,
+        remove_original,
+    )
+}
 
+fn write_vault(
+    source: &Path,
+    key: &[u8; KEY_LEN],
+    mode: u8,
+    key_data: &[u8],
+    remove_original: bool,
+) -> CoreResult<PathBuf> {
     let vault_path = vault_output_path(source)?;
-    let mut out = File::create(&vault_path)?;
-    out.write_all(VAULT_MAGIC)?;
-    out.write_all(&[VAULT_VERSION, MODE_WINDOWS_PIN])?;
-    let wrapped_len = u32::try_from(wrapped_key.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "wrapped key too large"))?;
-    out.write_all(&wrapped_len.to_le_bytes())?;
-    out.write_all(wrapped_key)?;
-    out.write_all(&nonce_bytes)?;
-    out.write_all(&ciphertext)?;
-    out.sync_all()?;
+    let conflict = || {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "{} already exists. Rename the existing vault first.",
+                vault_path.display()
+            ),
+        )
+    };
+    if vault_path.try_exists()? {
+        return Err(conflict().into());
+    }
+    let mut nonce = [0u8; NONCE_LEN];
+    fill_random(&mut nonce)?;
+    let payload = Zeroizing::new(pack_source_to_zip_bytes(source)?);
+    let ciphertext = encrypt_aes256_gcm(key, &nonce, &payload)?;
+    let mut header = Vec::from(VAULT_MAGIC);
+    header.extend([VAULT_VERSION, mode]);
+    if mode == MODE_WINDOWS_PIN {
+        header.extend((key_data.len() as u32).to_le_bytes());
+    }
+    header.extend(key_data);
+    header.extend(nonce);
 
+    // Only publish a complete file, even if the volume fills up or two lock jobs race.
+    let mut out = NamedTempFile::new_in(vault_path.parent().unwrap_or_else(|| Path::new(".")))?;
+    out.write_all(&header)?;
+    out.write_all(&ciphertext)?;
+    out.as_file().sync_all()?;
+    if remove_original {
+        out.rewind()?;
+        let mut buf = [0u8; 16 * 1024];
+        for bytes in [&header, &ciphertext] {
+            for chunk in bytes.chunks(buf.len()) {
+                out.read_exact(&mut buf[..chunk.len()])?;
+                if &buf[..chunk.len()] != chunk {
+                    return Err(
+                        io::Error::other("Vault verification failed. Original kept.").into(),
+                    );
+                }
+            }
+        }
+    }
+    out.persist_noclobber(&vault_path).map_err(|e| {
+        if e.error.kind() == io::ErrorKind::AlreadyExists {
+            conflict()
+        } else {
+            e.error
+        }
+    })?;
     if remove_original {
         remove_source_path(source)?;
     }
@@ -136,25 +177,34 @@ pub fn lock_to_vault_with_wrapped_key(
 
 /// Reads the DPAPI-wrapped key blob from a [`VaultMode::WindowsPin`] `.oxivault` file.
 pub fn read_vault_wrapped_key(vault_path: &Path) -> CoreResult<Vec<u8>> {
-    let raw = fs::read(vault_path)?;
-    if raw.len() < 14 || &raw[..8] != VAULT_MAGIC || raw[8] != VAULT_VERSION {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid vault header").into());
-    }
-    if raw[9] != MODE_WINDOWS_PIN {
+    let mut file = File::open(vault_path)?;
+    let mut header = [0; 14];
+    file.read_exact(&mut header)?;
+    let len = wrapped_key_len(&header, file.metadata()?.len())?;
+    let mut wrapped = vec![0; len];
+    file.read_exact(&mut wrapped)?;
+    Ok(wrapped)
+}
+
+fn wrapped_key_len(header: &[u8], file_len: u64) -> io::Result<usize> {
+    if header.len() < 14
+        || &header[..8] != VAULT_MAGIC
+        || header[8] != VAULT_VERSION
+        || header[9] != MODE_WINDOWS_PIN
+    {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "vault is password-protected, not Windows PIN-protected",
-        )
-        .into());
+            io::ErrorKind::InvalidData,
+            "invalid Windows Hello vault header",
+        ));
     }
-    let wrapped_len = u32::from_le_bytes([raw[10], raw[11], raw[12], raw[13]]) as usize;
-    let end = 14usize
-        .checked_add(wrapped_len)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "corrupt wrapped key length"))?;
-    if raw.len() < end + NONCE_LEN {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated vault file").into());
+    let len = u32::from_le_bytes([header[10], header[11], header[12], header[13]]) as usize;
+    if len == 0 || len > MAX_WRAPPED_LEN || file_len <= (14 + len + NONCE_LEN + TAG_LEN) as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid wrapped key or incomplete vault",
+        ));
     }
-    Ok(raw[14..end].to_vec())
+    Ok(len)
 }
 
 /// Decrypts a password-protected `.oxivault` file into `dest_dir` and returns the restored top-level path.
@@ -180,8 +230,8 @@ pub fn unlock_from_vault(
     let nonce = &raw[10 + SALT_LEN..header_len];
     let ciphertext = &raw[header_len..];
 
-    let key = derive_key_argon2id(password.as_bytes(), salt)?;
-    let plaintext = decrypt_aes256_gcm(&key, nonce, ciphertext)?;
+    let key = Zeroizing::new(derive_key_argon2id(password.as_bytes(), salt)?);
+    let plaintext = Zeroizing::new(decrypt_aes256_gcm(&key, nonce, ciphertext)?);
     let restored = unpack_zip_bytes(&plaintext, dest_dir)?;
 
     if remove_vault {
@@ -198,28 +248,12 @@ pub fn unlock_from_vault_with_key(
     remove_vault: bool,
 ) -> CoreResult<PathBuf> {
     let raw = fs::read(vault_path)?;
-    if raw.len() < 14 || &raw[..8] != VAULT_MAGIC || raw[8] != VAULT_VERSION {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid vault file").into());
-    }
-    if raw[9] != MODE_WINDOWS_PIN {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "vault is not Windows PIN-protected",
-        )
-        .into());
-    }
-    let wrapped_len = u32::from_le_bytes([raw[10], raw[11], raw[12], raw[13]]) as usize;
-    let nonce_start = 14usize
-        .checked_add(wrapped_len)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "corrupt vault header"))?;
+    let nonce_start = 14 + wrapped_key_len(&raw, raw.len() as u64)?;
     let ct_start = nonce_start + NONCE_LEN;
-    if raw.len() < ct_start {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated vault file").into());
-    }
     let nonce = &raw[nonce_start..ct_start];
     let ciphertext = &raw[ct_start..];
 
-    let plaintext = decrypt_aes256_gcm(raw_key, nonce, ciphertext)?;
+    let plaintext = Zeroizing::new(decrypt_aes256_gcm(raw_key, nonce, ciphertext)?);
     let restored = unpack_zip_bytes(&plaintext, dest_dir)?;
 
     if remove_vault {
@@ -357,12 +391,12 @@ fn unpack_zip_bytes(bytes: &[u8], dest_dir: &Path) -> CoreResult<PathBuf> {
     let renamed_top: Option<(std::ffi::OsString, std::ffi::OsString)> =
         orig_top.as_ref().and_then(|top| {
             let candidate = dest_dir.join(top);
-            if !candidate.exists() {
+            let Ok(cand_meta) = fs::symlink_metadata(&candidate) else {
                 return None;
-            }
+            };
             let top_str = top.to_string_lossy();
             let (stem, ext) = match top_str.rfind('.') {
-                Some(dot) if dot > 0 && !candidate.is_dir() => (&top_str[..dot], &top_str[dot..]),
+                Some(dot) if dot > 0 && !cand_meta.is_dir() => (&top_str[..dot], &top_str[dot..]),
                 _ => (top_str.as_ref(), ""),
             };
             let mut n = 1u32;
@@ -372,7 +406,7 @@ fn unpack_zip_bytes(bytes: &[u8], dest_dir: &Path) -> CoreResult<PathBuf> {
                 } else {
                     format!("{stem} (unlocked {n}){ext}")
                 };
-                if !dest_dir.join(&alt_name).exists() {
+                if fs::symlink_metadata(dest_dir.join(&alt_name)).is_err() {
                     return Some((top.clone(), std::ffi::OsString::from(alt_name)));
                 }
                 n += 1;
@@ -380,6 +414,8 @@ fn unpack_zip_bytes(bytes: &[u8], dest_dir: &Path) -> CoreResult<PathBuf> {
         });
 
     let mut top_result: Option<PathBuf> = None;
+    let mut dirs = Vec::new();
+    let mut staged = Vec::new();
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
@@ -405,21 +441,56 @@ fn unpack_zip_bytes(bytes: &[u8], dest_dir: &Path) -> CoreResult<PathBuf> {
         } else {
             rel
         };
+        let mut out_path = dest_dir.to_path_buf();
+        for part in mapped_rel.components() {
+            match part {
+                std::path::Component::Normal(name) if !name.to_string_lossy().contains(':') => {
+                    out_path.push(name);
+                }
+                std::path::Component::CurDir => continue,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Unsupported vault entry name",
+                    )
+                    .into());
+                }
+            }
+            if let Ok(meta) = fs::symlink_metadata(&out_path) {
+                if meta.file_attributes() & crate::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Cannot unlock through a link: {}", out_path.display()),
+                    )
+                    .into());
+                }
+            }
+        }
         if top_result.is_none() {
             if let Some(first) = mapped_rel.components().next() {
                 top_result = Some(dest_dir.join(first.as_os_str()));
             }
         }
-        let out_path = dest_dir.join(&mapped_rel);
         if entry.is_dir() {
-            fs::create_dir_all(&out_path)?;
+            dirs.push(out_path);
         } else {
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let mut out = File::create(&out_path)?;
-            io::copy(&mut entry, &mut out)?;
+            let parent = out_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(dest_dir);
+            let mut tmp = NamedTempFile::new_in(parent)?;
+            io::copy(&mut entry, tmp.as_file_mut())?;
+            staged.push((tmp.into_temp_path(), out_path));
         }
+    }
+    for dir in dirs {
+        fs::create_dir_all(dir)?;
+    }
+    for (tmp, path) in staged {
+        tmp.persist_noclobber(path).map_err(|e| e.error)?;
     }
     Ok(top_result.unwrap_or_else(|| dest_dir.to_path_buf()))
 }
@@ -430,6 +501,17 @@ fn collect_inputs(
     out: &mut Vec<(PathBuf, String)>,
 ) -> io::Result<()> {
     let meta = fs::symlink_metadata(disk_path)?;
+    if meta.file_attributes() & crate::FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || !(meta.is_file() || meta.is_dir())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "Cannot safely protect a link or reparse point: {}",
+                disk_path.display()
+            ),
+        ));
+    }
     if meta.is_dir() {
         let mut had_child = false;
         for entry in fs::read_dir(disk_path)? {

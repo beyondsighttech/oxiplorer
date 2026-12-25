@@ -6,11 +6,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HWND};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HWND};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
-    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
-    RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
+    REG_VALUE_TYPE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
 use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 
@@ -76,221 +76,321 @@ pub struct ShellSwitchStatus {
     pub recovery_reg: PathBuf,
 }
 
-/// Writes recovery scripts BEFORE mutating HKCU `Winlogon\Shell` to `"<exe_path>" --shell`.
-pub fn install_shell(
-    paths: &ShellRegistryPaths,
-    exe_path: &Path,
-) -> Win32Result<ShellSwitchStatus> {
-    if !exe_path.is_file() {
-        return Err(Win32Error::InvalidInput(format!(
-            "executable does not exist: {}",
-            exe_path.display()
-        )));
-    }
-    write_recovery_scripts(paths)?;
-
-    let canonical = fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
-    let cleaned = strip_verbatim_prefix(&canonical);
-    let shell_cmd = format!("\"{cleaned}\" --shell");
-    write_hkcu_sz(&paths.winlogon_subkey, "Shell", &shell_cmd)?;
-
-    query_shell_status(paths)
+// A snapshot is attached to each specific value, never to an entire class tree.
+// Keep the original type as well as the unexpanded text for REG_EXPAND_SZ.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct TextValue {
+    text: String,
+    expand: bool,
 }
 
-/// Removes ONLY the per-user `Shell` value from `winlogon_subkey`, leaving all other values intact.
-pub fn uninstall_shell(paths: &ShellRegistryPaths) -> Win32Result<()> {
-    delete_hkcu_value(&paths.winlogon_subkey, "Shell")
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Snapshot {
+    previous: Option<TextValue>,
+    installed: String,
 }
 
-/// Registers `OxiPlorer` as the per-user default handler for `Folder`, `Directory`, `Drive`,
-/// and `Win+E` (`CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}`), overriding Windows 11's
-/// `DelegateExecute` COM hook cleanly inside `HKCU` only.
-pub fn set_default_explorer(paths: &ShellRegistryPaths, exe_path: &Path) -> Win32Result<()> {
-    if !exe_path.is_file() {
-        return Err(Win32Error::InvalidInput(format!(
-            "executable does not exist: {}",
-            exe_path.display()
-        )));
+struct Setting {
+    key: String,
+    name: &'static str,
+    value: String,
+}
+
+impl Setting {
+    fn marker(&self) -> String {
+        format!("OxiPlorerBackup.{}", self.name)
     }
-    write_recovery_scripts(paths)?;
 
-    let canonical = fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
-    let cleaned = strip_verbatim_prefix(&canonical);
-    let open_path_cmd = format!("\"{cleaned}\" \"%1\"");
-    let launch_cmd = format!("\"{cleaned}\"");
+    fn current(&self) -> Win32Result<Option<TextValue>> {
+        read_hkcu_text(&self.key, self.name)
+    }
 
+    fn snapshot(&self) -> Win32Result<Option<Snapshot>> {
+        let Some(raw) = read_hkcu_text(&self.key, &self.marker())? else {
+            return Ok(None);
+        };
+        serde_json::from_str(&raw.text)
+            .map(Some)
+            .map_err(|err| Win32Error::InvalidInput(format!("Unreadable OxiPlorer backup. {err}")))
+    }
+
+    fn legacy(&self, current: &str) -> bool {
+        // v0.1 used a shared marker for folder verbs and none for the login shell.
+        if self.name == "Shell" {
+            return is_legacy_command(current, true);
+        }
+        if self.name == "DelegateExecute" {
+            return current.is_empty()
+                && read_hkcu_sz(&self.key, "")
+                    .is_some_and(|command| is_legacy_command(&command, false));
+        }
+        if self.key.ends_with(r"\shell") {
+            return current == "open"
+                && read_hkcu_sz(&self.key, MANAGED_MARKER).as_deref() == Some("1");
+        }
+        is_legacy_command(current, false)
+    }
+
+    fn owned(&self, current: &Option<TextValue>, snapshot: &Option<Snapshot>) -> bool {
+        current.as_ref().is_some_and(|v| {
+            !v.expand
+                && match snapshot {
+                    Some(backup) => backup.installed == v.text,
+                    None => self.legacy(&v.text),
+                }
+        })
+    }
+
+    fn is_active(&self) -> Win32Result<bool> {
+        Ok(self.owned(&self.current()?, &self.snapshot()?))
+    }
+
+    fn restore(&self) -> Win32Result<()> {
+        let current = self.current()?;
+        let backup = self.snapshot()?;
+        if self.owned(&current, &backup) {
+            match backup.as_ref().and_then(|b| b.previous.as_ref()) {
+                Some(old) => write_hkcu_text(&self.key, self.name, &old.text, old.expand)?,
+                None => delete_hkcu_value(&self.key, self.name)?,
+            }
+        }
+        if backup.is_some() {
+            delete_hkcu_value(&self.key, &self.marker())?;
+        }
+        if self.name.is_empty() && read_hkcu_sz(&self.key, MANAGED_MARKER).as_deref() == Some("1") {
+            delete_hkcu_value(&self.key, MANAGED_MARKER)?;
+        }
+        Ok(())
+    }
+}
+
+fn is_legacy_command(command: &str, shell: bool) -> bool {
+    let Some((exe, args)) = command
+        .trim()
+        .strip_prefix('"')
+        .and_then(|s| s.split_once('"'))
+    else {
+        return false;
+    };
+    let name = Path::new(exe)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    (name.eq_ignore_ascii_case("oxiplorer.exe") || name.eq_ignore_ascii_case("rexplorer.exe"))
+        && if shell {
+            args.trim() == "--shell"
+        } else {
+            matches!(args.trim(), "" | "%1" | "\"%1\"")
+        }
+}
+
+fn shell_setting(paths: &ShellRegistryPaths, exe: &str) -> Setting {
+    Setting {
+        key: paths.winlogon_subkey.clone(),
+        name: "Shell",
+        value: format!("\"{exe}\" --shell"),
+    }
+}
+
+fn folder_settings(paths: &ShellRegistryPaths, exe: &str) -> Vec<Setting> {
+    let mut settings = Vec::new();
     for class in FOLDER_CLASSES {
-        // Override HKLM's `shell\(default) = "none"` on Directory/Drive so our `open` verb runs.
-        let shell_key = format!(r"{}\{class}\shell", paths.classes_prefix);
-        write_hkcu_sz(&shell_key, "", "open")?;
-        write_hkcu_sz(&shell_key, MANAGED_MARKER, "1")?;
-
-        let open_cmd_key = format!(r"{}\{class}\shell\open\command", paths.classes_prefix);
-        write_hkcu_sz(&open_cmd_key, "", &open_path_cmd)?;
-        // Empty `DelegateExecute` shadows HKLM's `{11dbb47c-...}` so Windows runs `(default)` instead of explorer.exe.
-        write_hkcu_sz(&open_cmd_key, "DelegateExecute", "")?;
-        write_hkcu_sz(&open_cmd_key, MANAGED_MARKER, "1")?;
+        let shell = format!(r"{}\{class}\shell", paths.classes_prefix);
+        let key = format!(r"{shell}\open\command");
+        settings.push(Setting {
+            key: shell,
+            name: "",
+            value: "open".into(),
+        });
+        // A trailing backslash before a closing quote is special to Windows command-line
+        // parsing. Drive letters contain no spaces, so pass just the drive root unquoted.
+        let arg = if class == "Drive" { "%1" } else { "\"%1\"" };
+        settings.push(Setting {
+            key: key.clone(),
+            name: "",
+            value: format!("\"{exe}\" {arg}"),
+        });
+        settings.push(Setting {
+            key,
+            name: "DelegateExecute",
+            value: String::new(),
+        });
     }
-
-    // Override `Win+E` and Taskbar File Explorer launch handler (`CLSID\{52205fd8-...}`).
-    let win_e_cmd_key = format!(
+    let key = format!(
         r"{}\{WIN_E_CLSID}\shell\opennewwindow\command",
         paths.classes_prefix
     );
-    write_hkcu_sz(&win_e_cmd_key, "", &launch_cmd)?;
-    write_hkcu_sz(&win_e_cmd_key, "DelegateExecute", "")?;
-    write_hkcu_sz(&win_e_cmd_key, MANAGED_MARKER, "1")?;
+    settings.push(Setting {
+        key: key.clone(),
+        name: "",
+        value: format!("\"{exe}\""),
+    });
+    settings.push(Setting {
+        key,
+        name: "DelegateExecute",
+        value: String::new(),
+    });
+    settings
+}
 
-    // Notify Windows Shell of association changes immediately (only for real production classes).
-    if paths
-        .classes_prefix
-        .eq_ignore_ascii_case(r"Software\Classes")
-    {
-        // SAFETY: Standard Win32 shell association change broadcast.
-        unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+fn register(paths: &ShellRegistryPaths, exe_path: &Path, login_shell: bool) -> Win32Result<()> {
+    if !exe_path.is_file() {
+        return Err(Win32Error::InvalidInput(format!(
+            "executable does not exist: {}",
+            exe_path.display()
+        )));
+    }
+    let canonical = fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
+    let exe = strip_verbatim_prefix(&canonical);
+    let mut settings = folder_settings(paths, &exe);
+    settings.push(shell_setting(paths, &exe));
+    let mut plan = Vec::new();
+    let mut reg = "Windows Registry Editor Version 5.00\r\n\r\n".to_string();
+    for setting in settings {
+        let apply = login_shell == (setting.name == "Shell");
+        let current = setting.current()?;
+        let backup = setting.snapshot()?;
+        let ours = setting.owned(&current, &backup);
+        if !apply && !ours {
+            continue;
+        }
+        let previous = if ours {
+            backup.and_then(|b| b.previous)
+        } else {
+            current
+        };
+        recovery_entry(&mut reg, &setting, previous.as_ref());
+        if apply {
+            let snapshot = Snapshot {
+                previous,
+                installed: setting.value.clone(),
+            };
+            let json = serde_json::to_string(&snapshot)
+                .map_err(|e| Win32Error::InvalidInput(e.to_string()))?;
+            plan.push((setting, json));
+        }
+    }
+    // A failed backup or script write must never leave a new handler without recovery.
+    write_recovery_scripts(paths, &reg)?;
+    for (setting, data) in plan {
+        write_hkcu_text(&setting.key, &setting.marker(), &data, false)?;
+        write_hkcu_text(&setting.key, setting.name, &setting.value, false)?;
     }
     Ok(())
 }
 
-/// Removes ONLY `OxiPlorer`-managed `Folder`, `Directory`, `Drive`, and `Win+E` HKCU overrides.
-pub fn unset_default_explorer(paths: &ShellRegistryPaths) -> Win32Result<()> {
-    for class in FOLDER_CLASSES {
-        let open_cmd_key = format!(r"{}\{class}\shell\open\command", paths.classes_prefix);
-        let is_ours = read_hkcu_sz(&open_cmd_key, MANAGED_MARKER).as_deref() == Some("1")
-            || read_hkcu_sz(&open_cmd_key, "").as_deref().is_some_and(|v| {
-                let lower = v.to_ascii_lowercase();
-                lower.contains("oxiplorer") || lower.contains("rexplorer")
-            });
-        if is_ours {
-            let open_key = format!(r"{}\{class}\shell\open", paths.classes_prefix);
-            delete_hkcu_tree(&open_key)?;
-        }
-        let shell_key = format!(r"{}\{class}\shell", paths.classes_prefix);
-        if read_hkcu_sz(&shell_key, MANAGED_MARKER).as_deref() == Some("1") {
-            let _ = delete_hkcu_value(&shell_key, "");
-            let _ = delete_hkcu_value(&shell_key, MANAGED_MARKER);
-        }
-    }
+/// Write recovery files before opting into the per-user login shell.
+pub fn install_shell(
+    paths: &ShellRegistryPaths,
+    exe_path: &Path,
+) -> Win32Result<ShellSwitchStatus> {
+    register(paths, exe_path, true)?;
+    query_shell_status(paths)
+}
 
-    let win_e_cmd_key = format!(
-        r"{}\{WIN_E_CLSID}\shell\opennewwindow\command",
-        paths.classes_prefix
-    );
-    let win_e_ours = read_hkcu_sz(&win_e_cmd_key, MANAGED_MARKER).as_deref() == Some("1")
-        || read_hkcu_sz(&win_e_cmd_key, "")
-            .as_deref()
-            .is_some_and(|v| {
-                let lower = v.to_ascii_lowercase();
-                lower.contains("oxiplorer") || lower.contains("rexplorer")
-            });
-    if win_e_ours {
-        let win_e_root = format!(r"{}\{WIN_E_CLSID}", paths.classes_prefix);
-        delete_hkcu_tree(&win_e_root)?;
-    }
+/// Restore the prior per-user shell only if the current one is still ours.
+pub fn uninstall_shell(paths: &ShellRegistryPaths) -> Win32Result<()> {
+    shell_setting(paths, "").restore()
+}
 
+fn notify_folder_change(paths: &ShellRegistryPaths) {
     if paths
         .classes_prefix
         .eq_ignore_ascii_case(r"Software\Classes")
     {
-        // SAFETY: Standard Win32 shell association change broadcast.
+        // SAFETY: Broadcast only when changing real associations, never for isolated tests.
         unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
     }
+}
+
+/// Opt into the per-user folder, drive and Win+E associations independently of login.
+pub fn set_default_explorer(paths: &ShellRegistryPaths, exe_path: &Path) -> Win32Result<()> {
+    register(paths, exe_path, false)?;
+    notify_folder_change(paths);
+    Ok(())
+}
+
+/// Restore only our individual values, leaving sibling handlers and later changes untouched.
+pub fn unset_default_explorer(paths: &ShellRegistryPaths) -> Win32Result<()> {
+    // Restore legacy DelegateExecute while its identifying command still exists.
+    for setting in folder_settings(paths, "").into_iter().rev() {
+        setting.restore()?;
+    }
+    notify_folder_change(paths);
     Ok(())
 }
 
 /// Queries current per-user shell and default file explorer status.
 pub fn query_shell_status(paths: &ShellRegistryPaths) -> Win32Result<ShellSwitchStatus> {
-    let shell_value = read_hkcu_sz(&paths.winlogon_subkey, "Shell");
-    let is_rexplorer_shell = shell_value
-        .as_deref()
-        .is_some_and(|v| v.contains("--shell"));
-
-    let is_default_explorer = FOLDER_CLASSES.iter().all(|class| {
-        let open_cmd_key = format!(r"{}\{class}\shell\open\command", paths.classes_prefix);
-        read_hkcu_sz(&open_cmd_key, MANAGED_MARKER).as_deref() == Some("1")
-            || read_hkcu_sz(&open_cmd_key, "").as_deref().is_some_and(|v| {
-                let lower = v.to_ascii_lowercase();
-                lower.contains("oxiplorer") || lower.contains("rexplorer")
-            })
-    });
-
+    let shell = shell_setting(paths, "");
+    let mut is_default_explorer = true;
+    for setting in folder_settings(paths, "") {
+        if setting.key.ends_with(r"\open\command") && setting.name.is_empty() {
+            is_default_explorer &= setting.is_active()?;
+        }
+    }
     Ok(ShellSwitchStatus {
-        shell_value,
-        is_rexplorer_shell,
+        shell_value: shell.current()?.map(|v| v.text),
+        is_rexplorer_shell: shell.is_active()?,
         is_default_explorer,
         recovery_bat: paths.recovery_bat_path(),
         recovery_reg: paths.recovery_reg_path(),
     })
 }
 
-/// Immediately restores Windows stock `explorer.exe` shell and folder handlers and launches it.
+/// Roll back our registrations, then launch Windows Explorer for this session.
 pub fn restore_windows_shell(paths: &ShellRegistryPaths) -> Win32Result<()> {
     uninstall_shell(paths)?;
     unset_default_explorer(paths)?;
-    shell_execute(
-        HWND::default(),
-        Path::new(r"C:\Windows\explorer.exe"),
-        None,
-        None,
-    )
+    let root =
+        std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    shell_execute(HWND::default(), &root.join("explorer.exe"), None, None)
 }
 
-fn write_recovery_scripts(paths: &ShellRegistryPaths) -> Win32Result<()> {
+fn recovery_entry(reg: &mut String, setting: &Setting, old: Option<&TextValue>) {
+    use std::fmt::Write;
+    let name = if setting.name.is_empty() {
+        "@".into()
+    } else {
+        format!("\"{}\"", setting.name)
+    };
+    reg.push_str(&format!("[HKEY_CURRENT_USER\\{}]\r\n{name}=", setting.key));
+    if let Some(value) = old {
+        // Use hex encoding so Unicode, quotes and line breaks round-trip without
+        // embedding any previous command in the batch program.
+        let _ = write!(reg, "hex({}):", if value.expand { 2 } else { 1 });
+        for (i, byte) in to_wide(&value.text)
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .enumerate()
+        {
+            if i > 0 {
+                reg.push(',');
+            }
+            if i > 0 && i % 24 == 0 {
+                reg.push_str("\\\r\n  ");
+            }
+            let _ = write!(reg, "{byte:02x}");
+        }
+    } else {
+        reg.push('-');
+    }
+    reg.push_str(&format!("\r\n\"{}\"=-\r\n", setting.marker()));
+    if setting.name.is_empty() {
+        reg.push_str("\"OxiPlorerManaged\"=-\r\n");
+    }
+    reg.push_str("\r\n");
+}
+
+fn write_recovery_scripts(paths: &ShellRegistryPaths, reg: &str) -> Win32Result<()> {
+    let bat = "@echo off\r\n\
+        echo Restoring the saved Windows Explorer settings...\r\n\
+        \"%SystemRoot%\\System32\\reg.exe\" import \"%~dp0restore-windows-explorer.reg\" || exit /b 1\r\n\
+        start \"\" \"%SystemRoot%\\explorer.exe\"\r\n";
     fs::create_dir_all(&paths.recovery_dir)
-        .map_err(|e| Win32Error::Core(explorer_core::CoreError::Io(e)))?;
-
-    let winlogon_full = format!(r"HKCU\{}", paths.winlogon_subkey);
-    let bat = format!(
-        "@echo off\r\n\
-         echo Restoring standard Windows Explorer shell...\r\n\
-         reg delete \"{winlogon_full}\" /v Shell /f >nul 2>&1\r\n\
-         reg delete \"HKCU\\{}\\Folder\\shell\\open\" /f >nul 2>&1\r\n\
-         reg delete \"HKCU\\{}\\Folder\\shell\" /ve /f >nul 2>&1\r\n\
-         reg delete \"HKCU\\{}\\Directory\\shell\\open\" /f >nul 2>&1\r\n\
-         reg delete \"HKCU\\{}\\Directory\\shell\" /ve /f >nul 2>&1\r\n\
-         reg delete \"HKCU\\{}\\Drive\\shell\\open\" /f >nul 2>&1\r\n\
-         reg delete \"HKCU\\{}\\Drive\\shell\" /ve /f >nul 2>&1\r\n\
-         reg delete \"HKCU\\{}\\{WIN_E_CLSID}\" /f >nul 2>&1\r\n\
-         start \"\" \"C:\\Windows\\explorer.exe\"\r\n\
-         echo Done. Windows Explorer restored.\r\n",
-        paths.classes_prefix,
-        paths.classes_prefix,
-        paths.classes_prefix,
-        paths.classes_prefix,
-        paths.classes_prefix,
-        paths.classes_prefix,
-        paths.classes_prefix
-    );
-
-    let reg = format!(
-        "Windows Registry Editor Version 5.00\r\n\r\n\
-         [HKEY_CURRENT_USER\\{}]\r\n\
-         \"Shell\"=-\r\n\r\n\
-         [-HKEY_CURRENT_USER\\{}\\Folder\\shell\\open]\r\n\
-         [-HKEY_CURRENT_USER\\{}\\Directory\\shell\\open]\r\n\
-         [-HKEY_CURRENT_USER\\{}\\Drive\\shell\\open]\r\n\
-         [-HKEY_CURRENT_USER\\{}\\{WIN_E_CLSID}]\r\n\
-         [HKEY_CURRENT_USER\\{}\\Folder\\shell]\r\n\
-         @=-\r\n\
-         [HKEY_CURRENT_USER\\{}\\Directory\\shell]\r\n\
-         @=-\r\n\
-         [HKEY_CURRENT_USER\\{}\\Drive\\shell]\r\n\
-         @=-\r\n",
-        paths.winlogon_subkey,
-        paths.classes_prefix,
-        paths.classes_prefix,
-        paths.classes_prefix,
-        paths.classes_prefix,
-        paths.classes_prefix,
-        paths.classes_prefix,
-        paths.classes_prefix
-    );
-
-    fs::write(paths.recovery_bat_path(), bat)
-        .map_err(|e| Win32Error::Core(explorer_core::CoreError::Io(e)))?;
-    fs::write(paths.recovery_reg_path(), reg)
-        .map_err(|e| Win32Error::Core(explorer_core::CoreError::Io(e)))?;
-    Ok(())
+        .and_then(|_| fs::write(paths.recovery_reg_path(), reg))
+        .and_then(|_| fs::write(paths.recovery_bat_path(), bat))
+        .map_err(|e| Win32Error::Core(explorer_core::CoreError::Io(e)))
 }
 
 fn strip_verbatim_prefix(path: &Path) -> String {
@@ -300,7 +400,7 @@ fn strip_verbatim_prefix(path: &Path) -> String {
         .to_string()
 }
 
-fn write_hkcu_sz(subkey: &str, name: &str, value: &str) -> Win32Result<()> {
+fn write_hkcu_text(subkey: &str, name: &str, value: &str, expand: bool) -> Win32Result<()> {
     let sk = to_wide(subkey);
     let nm = to_wide(name);
     let val = to_wide(value);
@@ -331,7 +431,7 @@ fn write_hkcu_sz(subkey: &str, name: &str, value: &str) -> Win32Result<()> {
                 PCWSTR(nm.as_ptr())
             },
             0,
-            REG_SZ,
+            if expand { REG_EXPAND_SZ } else { REG_SZ },
             Some(bytes),
         )
         .ok();
@@ -342,27 +442,50 @@ fn write_hkcu_sz(subkey: &str, name: &str, value: &str) -> Win32Result<()> {
 }
 
 fn read_hkcu_sz(subkey: &str, name: &str) -> Option<String> {
+    read_hkcu_text(subkey, name).ok().flatten().map(|v| v.text)
+}
+
+fn read_hkcu_text(subkey: &str, name: &str) -> Win32Result<Option<TextValue>> {
     let sk = to_wide(subkey);
     let nm = to_wide(name);
-    let mut buf = [0u16; 1024];
-    let mut byte_len = (buf.len() * 2) as u32;
-    // SAFETY: Read-only HKCU registry string query into stack UTF-16 buffer.
+    let mut kind = REG_VALUE_TYPE::default();
+    let mut byte_len = 0u32;
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+    // SAFETY: First request only the byte count, then read that many bytes into
+    // owned UTF-16 storage. Any type mismatch or concurrent change stops the operation.
     let status = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             PCWSTR(sk.as_ptr()),
-            if name.is_empty() {
-                PCWSTR::null()
-            } else {
-                PCWSTR(nm.as_ptr())
-            },
-            RRF_RT_REG_SZ,
+            PCWSTR(nm.as_ptr()),
+            flags,
+            Some(&mut kind),
             None,
-            Some(buf.as_mut_ptr().cast::<c_void>()),
             Some(&mut byte_len),
         )
     };
-    status.is_ok().then(|| from_wide(&buf))
+    if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+        return Ok(None);
+    }
+    status.ok()?;
+    let mut buf = vec![0u16; byte_len as usize / 2 + 1];
+    byte_len = (buf.len() * 2) as u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sk.as_ptr()),
+            PCWSTR(nm.as_ptr()),
+            flags,
+            Some(&mut kind),
+            Some(buf.as_mut_ptr().cast::<c_void>()),
+            Some(&mut byte_len),
+        )
+        .ok()?;
+    }
+    Ok(Some(TextValue {
+        text: from_wide(&buf),
+        expand: kind == REG_EXPAND_SZ,
+    }))
 }
 
 fn delete_hkcu_value(subkey: &str, name: &str) -> Win32Result<()> {
@@ -400,16 +523,5 @@ fn delete_hkcu_value(subkey: &str, name: &str) -> Win32Result<()> {
         return Ok(());
     }
     del_status.ok()?;
-    Ok(())
-}
-
-fn delete_hkcu_tree(subkey: &str) -> Win32Result<()> {
-    let sk = to_wide(subkey);
-    // SAFETY: Deletes only our owned HKCU `shell\open` subtree.
-    let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(sk.as_ptr())) };
-    if status == ERROR_FILE_NOT_FOUND {
-        return Ok(());
-    }
-    status.ok()?;
     Ok(())
 }

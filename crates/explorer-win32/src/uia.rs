@@ -11,14 +11,14 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Accessibility::{
     CLSID_AccPropServices, IAccPropServices, IRawElementProviderSimple,
     IRawElementProviderSimple_Impl, NotificationKind_ActionCompleted,
-    NotificationProcessing_ImportantMostRecent, ProviderOptions, ProviderOptions_OverrideProvider,
-    ProviderOptions_ServerSideProvider, UIA_NamePropertyId, UiaHostProviderFromHwnd,
-    UiaRaiseNotificationEvent, UiaReturnRawElementProvider, UiaRootObjectId, PROPID_ACC_NAME,
-    UIA_PATTERN_ID, UIA_PROPERTY_ID,
+    NotificationProcessing_ImportantMostRecent, NotifyWinEvent, ProviderOptions,
+    ProviderOptions_OverrideProvider, ProviderOptions_ServerSideProvider, UIA_NamePropertyId,
+    UiaHostProviderFromHwnd, UiaRaiseNotificationEvent, UiaReturnRawElementProvider,
+    UiaRootObjectId, PROPID_ACC_NAME, UIA_PATTERN_ID, UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, CHILDID_SELF, OBJID_CLIENT, WM_GETOBJECT, WM_NCDESTROY,
+    GetClassNameW, CHILDID_SELF, EVENT_OBJECT_NAMECHANGE, OBJID_CLIENT, WM_GETOBJECT, WM_NCDESTROY,
 };
 
 use crate::window::{from_wide, to_wide};
@@ -100,11 +100,21 @@ pub fn set_accessible_name(hwnd: HWND, name: &str) -> Win32Result<()> {
     // Store the accessible name in thread-local state and ensure our UIA override subclass is
     // attached once (cleaned up automatically on `WM_NCDESTROY`).
     let key = hwnd.0 as isize;
-    let needs_install = ACCESSIBLE_NAMES.with(|map| {
+    let (needs_install, changed) = ACCESSIBLE_NAMES.with(|map| {
         let mut m = map.borrow_mut();
-        let existed = m.contains_key(&key);
-        m.insert(key, name.to_string());
-        !existed
+        match m.get(&key) {
+            Some(prev) => {
+                let changed = prev != name;
+                if changed {
+                    m.insert(key, name.to_string());
+                }
+                (false, changed)
+            }
+            None => {
+                m.insert(key, name.to_string());
+                (true, false)
+            }
+        }
     });
     if needs_install {
         // SAFETY: Attaches our `WM_GETOBJECT` override subclass to live `hwnd`.
@@ -116,6 +126,16 @@ pub fn set_accessible_name(hwnd: HWND, name: &str) -> Win32Result<()> {
             ACCESSIBLE_NAMES.with(|map| {
                 map.borrow_mut().remove(&key);
             });
+        }
+    } else if changed {
+        // SAFETY: Notifies NVDA/JAWS/Narrator of the live name update without stealing focus.
+        unsafe {
+            NotifyWinEvent(
+                EVENT_OBJECT_NAMECHANGE,
+                hwnd,
+                OBJID_CLIENT.0,
+                CHILDID_SELF as i32,
+            );
         }
     }
     Ok(())

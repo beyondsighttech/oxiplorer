@@ -118,7 +118,7 @@ fn test_shell_switcher_isolated_registry_roundtrip_and_rollback() {
 
     let bat_text = fs::read_to_string(&installed.recovery_bat).expect("read .bat");
     let reg_text = fs::read_to_string(&installed.recovery_reg).expect("read .reg");
-    assert!(bat_text.contains("Winlogon"));
+    assert!(bat_text.contains(r#"reg.exe" import "%~dp0restore-windows-explorer.reg""#));
     assert!(bat_text.contains("explorer.exe"));
     assert!(reg_text.contains("Winlogon"));
     assert!(reg_text.contains(r#""Shell"=-"#));
@@ -182,4 +182,125 @@ fn test_shell_switcher_isolated_registry_roundtrip_and_rollback() {
         Some("1"),
         "unrelated Winlogon value must survive uninstall_shell"
     );
+}
+
+#[test]
+fn rollback_preserves_other_shells_sibling_verbs_and_later_handler_changes() {
+    let root = format!(
+        r"Software\rust-explorer-test\managed-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let _cleanup = RegCleanupGuard {
+        root_subkey: root.clone(),
+    };
+    let tmp = tempdir().unwrap();
+    let paths = ShellRegistryPaths {
+        winlogon_subkey: format!(r"{root}\Winlogon"),
+        classes_prefix: format!(r"{root}\Classes"),
+        recovery_dir: tmp.path().to_path_buf(),
+    };
+    let before = r#""C:\Other Manager\other.exe" --shell"#;
+    let prior = r#""C:\Other Manager\other.exe" "%1""#;
+    let dir = format!(r"{}\Directory\shell", paths.classes_prefix);
+    let key = format!(r"{dir}\open\command");
+    let sibling = format!(r"{dir}\open\custom");
+    let after = r#""C:\Changed\later.exe" "%1""#;
+    let folder_key = format!(r"{}\Folder\shell\open\command", paths.classes_prefix);
+    let exe = std::env::current_exe().unwrap();
+
+    write_sz(&paths.winlogon_subkey, "Shell", before);
+    write_sz(&dir, "", "browse");
+    write_sz(&key, "", prior);
+    write_sz(&key, "DelegateExecute", "delegate");
+    write_sz(&sibling, "", "unrelated");
+    write_sz(&key, "KeepMe", "keep");
+    assert!(!query_shell_status(&paths).unwrap().is_rexplorer_shell);
+    uninstall_shell(&paths).unwrap();
+    unset_default_explorer(&paths).unwrap();
+    assert_eq!(
+        read_sz(&paths.winlogon_subkey, "Shell").as_deref(),
+        Some(before)
+    );
+    for _ in 0..2 {
+        install_shell(&paths, &exe).unwrap();
+        set_default_explorer(&paths, &exe).unwrap();
+    }
+    let reg = fs::read_to_string(paths.recovery_reg_path()).unwrap();
+    let bat = fs::read_to_string(paths.recovery_bat_path()).unwrap();
+    assert!(!reg.contains("[-HKEY_CURRENT_USER"));
+    assert!(!bat.contains("reg delete"));
+    write_sz(&folder_key, "", after);
+    assert!(!query_shell_status(&paths).unwrap().is_default_explorer);
+    for _ in 0..2 {
+        uninstall_shell(&paths).unwrap();
+        unset_default_explorer(&paths).unwrap();
+    }
+    assert_eq!(
+        read_sz(&paths.winlogon_subkey, "Shell").as_deref(),
+        Some(before)
+    );
+    assert_eq!(read_sz(&dir, "").as_deref(), Some("browse"));
+    assert_eq!(read_sz(&key, "").as_deref(), Some(prior));
+    assert_eq!(
+        read_sz(&key, "DelegateExecute").as_deref(),
+        Some("delegate")
+    );
+    assert_eq!(read_sz(&key, "KeepMe").as_deref(), Some("keep"));
+    assert_eq!(read_sz(&sibling, "").as_deref(), Some("unrelated"));
+    assert_eq!(read_sz(&folder_key, "").as_deref(), Some(after));
+    install_shell(&paths, &exe).unwrap();
+    write_sz(&paths.winlogon_subkey, "Shell", "later.exe");
+    uninstall_shell(&paths).unwrap();
+    assert_eq!(
+        read_sz(&paths.winlogon_subkey, "Shell").as_deref(),
+        Some("later.exe")
+    );
+}
+
+#[test]
+fn legacy_rollback_targets_exact_executable_names_and_only_known_values() {
+    let root = format!(
+        r"Software\rust-explorer-test\legacy-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let _cleanup = RegCleanupGuard {
+        root_subkey: root.clone(),
+    };
+    let tmp = tempdir().unwrap();
+    let paths = ShellRegistryPaths {
+        winlogon_subkey: format!(r"{root}\Winlogon"),
+        classes_prefix: format!(r"{root}\Classes"),
+        recovery_dir: tmp.path().to_path_buf(),
+    };
+    let cmd = format!(r"{}\Drive\shell\open\command", paths.classes_prefix);
+    let other = format!(r"{}\Folder\shell\open\command", paths.classes_prefix);
+    write_sz(
+        &paths.winlogon_subkey,
+        "Shell",
+        r#""C:\Apps\OxiPlorer.exe" --shell"#,
+    );
+    write_sz(&cmd, "", r#""C:\Apps\OxiPlorer.exe" "%1""#);
+    write_sz(&cmd, "OxiPlorerManaged", "1");
+    write_sz(&cmd, "DelegateExecute", "");
+    write_sz(&cmd, "KeepMe", "custom");
+    let changed = r#""C:\oxiplorer\Other.exe" "%1""#;
+    write_sz(&other, "", changed);
+    write_sz(&other, "OxiPlorerManaged", "1");
+    write_sz(&other, "DelegateExecute", "other");
+    uninstall_shell(&paths).unwrap();
+    unset_default_explorer(&paths).unwrap();
+    assert_eq!(read_sz(&paths.winlogon_subkey, "Shell"), None);
+    assert_eq!(read_sz(&cmd, ""), None);
+    assert_eq!(read_sz(&cmd, "DelegateExecute"), None);
+    assert_eq!(read_sz(&cmd, "KeepMe").as_deref(), Some("custom"));
+    assert_eq!(read_sz(&other, "").as_deref(), Some(changed));
+    assert_eq!(read_sz(&other, "DelegateExecute").as_deref(), Some("other"));
 }

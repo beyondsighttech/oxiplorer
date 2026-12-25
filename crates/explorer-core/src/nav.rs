@@ -116,6 +116,7 @@ impl TabState {
 #[derive(Debug, Clone)]
 pub struct TabManager {
     tabs: Vec<TabState>,
+    closed: Vec<(usize, TabState)>,
     active_index: usize,
     next_id: u64,
     default_sort: SortSpec,
@@ -128,6 +129,7 @@ impl TabManager {
         let default_sort = SortSpec::default();
         Self {
             tabs: vec![TabState::new(1, initial, default_sort)],
+            closed: Vec::new(),
             active_index: 0,
             next_id: 2,
             default_sort,
@@ -154,13 +156,46 @@ impl TabManager {
         if self.tabs.len() <= 1 || index >= self.tabs.len() {
             return false;
         }
-        self.tabs.remove(index);
+        let mut tab = self.tabs.remove(index);
+        // Reopening should never keep credentials from a closed remote session in memory.
+        let scrub = |loc: &mut Location| {
+            if let Location::Remote(url) = loc {
+                url.password = None;
+            }
+        };
+        scrub(&mut tab.location);
+        for location in tab
+            .back_stack
+            .iter_mut()
+            .chain(tab.forward_stack.iter_mut())
+        {
+            scrub(location);
+        }
+        if self.closed.len() == 10 {
+            self.closed.remove(0);
+        }
+        self.closed.push((index, tab));
         if self.active_index >= self.tabs.len() {
             self.active_index = self.tabs.len() - 1;
         } else if index < self.active_index {
             self.active_index -= 1;
         }
         true
+    }
+
+    /// Reopen the most recently closed tab at its old position, including its navigation history.
+    pub fn reopen_closed(&mut self) -> bool {
+        let Some((position, tab)) = self.closed.pop() else {
+            return false;
+        };
+        self.active_index = position.min(self.tabs.len());
+        self.tabs.insert(self.active_index, tab);
+        true
+    }
+
+    #[must_use]
+    pub fn can_reopen(&self) -> bool {
+        !self.closed.is_empty()
     }
 
     /// Switches active tab to `index` if in bounds.

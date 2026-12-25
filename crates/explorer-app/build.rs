@@ -1,11 +1,13 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets/oxiplorer.manifest");
+    println!("cargo:rerun-if-changed=assets/oxiplorer.ico");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
-        let ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
+        let ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.0".to_string());
         let mut res = winresource::WindowsResource::new();
         res.set_manifest_file("assets/oxiplorer.manifest");
+        res.set_icon("assets/oxiplorer.ico");
         res.set("ProductName", "OxiPlorer");
         res.set(
             "FileDescription",

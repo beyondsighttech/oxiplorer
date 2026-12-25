@@ -6,6 +6,7 @@ mod address_bar;
 mod desktop_window;
 mod dialogs;
 mod explorer_window;
+mod preferences;
 mod quick_link;
 mod run_dialog;
 mod settings_dialog;
@@ -38,7 +39,7 @@ use windows::Win32::System::Console::{
     AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, PostMessageW, TranslateMessage, MSG, WM_APP,
+    DispatchMessageW, GetMessageW, PostThreadMessageW, TranslateMessage, MSG, WM_APP,
 };
 
 use crate::explorer_window::{
@@ -124,7 +125,7 @@ fn main() -> Result<()> {
                     }
                 }
                 Err(e) => {
-                    eprintln!("Update check failed ({repo}): {e}");
+                    anyhow::bail!("Update check failed ({repo}): {e}");
                 }
             }
             let _ = std::io::stdout().flush();
@@ -192,7 +193,7 @@ fn run_cli_subcommand(cmd: &CliCommand) -> Result<()> {
         }
         CliCommand::ShellUninstall => {
             uninstall_shell(&paths)?;
-            println!("Removed per-user HKCU Winlogon Shell override.");
+            println!("Rolled back any OxiPlorer login shell override.");
         }
         CliCommand::ShellStatus => {
             let status = query_shell_status(&paths)?;
@@ -217,7 +218,7 @@ fn run_cli_subcommand(cmd: &CliCommand) -> Result<()> {
         }
         CliCommand::UnsetDefaultExplorer => {
             unset_default_explorer(&paths)?;
-            println!("Restored default Windows folder handler overrides.");
+            println!("Rolled back any OxiPlorer folder handler overrides.");
         }
         _ => {}
     }
@@ -295,21 +296,9 @@ fn run_standalone_explorer_loc(
 
     let (ipc_tx, ipc_rx) = crossbeam_channel::unbounded::<IpcMessage>();
 
-    let cfg_for_new = Rc::clone(&config);
-    let on_new_window: Rc<dyn Fn(Location)> = Rc::new(move |loc| {
-        let cfg_clone = Rc::clone(&cfg_for_new);
-        let noop: Rc<dyn Fn(Location)> = Rc::new(|_| {});
-        let _ = ExplorerWindow::create(loc, None, false, cfg_clone, noop);
-    });
-
-    let main_hwnd = ExplorerWindow::create(
-        initial_loc,
-        select_name,
-        synthetic_1m,
-        Rc::clone(&config),
-        on_new_window,
-    )?;
-    let main_raw = main_hwnd.0 as usize;
+    ExplorerWindow::create(initial_loc, select_name, synthetic_1m, Rc::clone(&config))?;
+    // SAFETY: The STA and its message queue live until the last Explorer window closes.
+    let ui_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
 
     let _ipc_server = if !synthetic_1m {
         start_ipc_server(
@@ -318,12 +307,7 @@ fn run_standalone_explorer_loc(
                 if ipc_tx.send(msg).is_ok() {
                     // SAFETY: Wakes UI thread to process incoming IPC open-tab request.
                     let _ = unsafe {
-                        PostMessageW(
-                            HWND(main_raw as *mut _),
-                            WM_APP_IPC_WAKE,
-                            WPARAM(0),
-                            LPARAM(0),
-                        )
+                        PostThreadMessageW(ui_thread, WM_APP_IPC_WAKE, WPARAM(0), LPARAM(0))
                     };
                 }
             }),
@@ -336,7 +320,8 @@ fn run_standalone_explorer_loc(
     let mut msg = MSG::default();
     // SAFETY: Standard Win32 STA message pump.
     while unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) }.as_bool() {
-        if msg.message == WM_APP_IPC_WAKE {
+        // A nested dialog loop may already have consumed the wake message.
+        if !ipc_rx.is_empty() {
             while let Ok(IpcMessage::OpenPath {
                 path,
                 select,
@@ -347,17 +332,13 @@ fn run_standalone_explorer_loc(
                 let sel =
                     select.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
                 if new_window {
-                    let _ = ExplorerWindow::create(
-                        loc,
-                        sel,
-                        false,
-                        Rc::clone(&config),
-                        Rc::new(|_| {}),
-                    );
+                    let _ = ExplorerWindow::create(loc, sel, false, Rc::clone(&config));
                 } else if let Some(target) = active_explorer_hwnd() {
                     open_tab_in_window(target, loc, sel);
                 }
             }
+        }
+        if msg.message == WM_APP_IPC_WAKE {
             continue;
         }
         if handle_explorer_message_shortcut(&msg) {

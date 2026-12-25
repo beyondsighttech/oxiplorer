@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use explorer_core::{
     AppConfig, AppEntry, AppIndex, AppTarget, Location, PinnedApp, StartMenuStyle,
@@ -26,18 +27,18 @@ use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, HF
 use windows::Win32::UI::Controls::EM_SETCUEBANNER;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, SetFocus, VK_APPS, VK_DOWN, VK_ESCAPE, VK_F10, VK_RETURN, VK_SHIFT,
-    VK_TAB,
+    VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GetClientRect, GetCursorPos, GetNextDlgTabItem, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextW, IsChild, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    GetWindowTextW, IsChild, IsWindow, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
     TrackPopupMenuEx, BM_CLICK, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, LBN_DBLCLK,
     LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, MF_STRING, MSG,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_NCDESTROY, WM_SETFOCUS, WM_SETFONT, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_CONTROLPARENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_COMMAND,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_NCDESTROY, WM_SETFOCUS, WM_SETFONT, WM_SETREDRAW, WS_BORDER,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::dialogs::confirm_destructive_action;
@@ -62,12 +63,15 @@ const ID_PLACE_RUN: usize = 5109;
 
 thread_local! {
     static ACTIVE_START_HWND: RefCell<Option<HWND>> = const { RefCell::new(None) };
+    // Prevents clicking the Taskbar Start button from closing via WA_INACTIVE and immediately reopening.
+    static LAST_DEACTIVATED_TO_TASKBAR: RefCell<Option<(Instant, HWND)>> = const { RefCell::new(None) };
 }
 
 /// Accessible Start Menu popup window (Win 11 or Classic Win 7 two-column layout).
 pub struct StartMenuWindow {
     hwnd: HWND,
     anchor_taskbar: HWND,
+    previous_focus: HWND,
     font: HFONT,
     theme: ThemeState,
     style: StartMenuStyle,
@@ -78,9 +82,22 @@ pub struct StartMenuWindow {
     on_open_explorer: Rc<dyn Fn(Location)>,
     on_open_run: Rc<dyn Fn(HWND)>,
     displayed: Vec<AppEntry>,
+    in_modal: bool,
 }
 
 impl StartMenuWindow {
+    /// Refreshes the open Start Menu's app list (e.g., when background app indexing finishes).
+    pub fn refresh_if_open() {
+        let Some(hwnd) = ACTIVE_START_HWND.with(|c| *c.borrow()) else {
+            return;
+        };
+        if let Some(state_rc) = clone_start_state(hwnd) {
+            if let Ok(mut menu) = state_rc.try_borrow_mut() {
+                menu.refresh_results();
+            }
+        }
+    }
+
     /// Toggles the Start Menu above `anchor_taskbar` (closes if already open).
     pub fn toggle(
         anchor_taskbar: HWND,
@@ -91,8 +108,15 @@ impl StartMenuWindow {
         on_open_run: Rc<dyn Fn(HWND)>,
     ) {
         if let Some(existing) = ACTIVE_START_HWND.with(|c| *c.borrow()) {
-            // SAFETY: Closes currently open Start Menu popup.
-            let _ = unsafe { DestroyWindow(existing) };
+            close_start_menu(existing);
+            return;
+        }
+        let just_dismissed_by_taskbar = LAST_DEACTIVATED_TO_TASKBAR.with(|c| {
+            c.borrow_mut().take().is_some_and(|(at, tb)| {
+                tb == anchor_taskbar && at.elapsed() < Duration::from_millis(250)
+            })
+        });
+        if just_dismissed_by_taskbar {
             return;
         }
         Self::open_now(
@@ -102,6 +126,7 @@ impl StartMenuWindow {
             app_index,
             on_open_explorer,
             on_open_run,
+            None,
         );
     }
 
@@ -112,29 +137,38 @@ impl StartMenuWindow {
         app_index: Rc<RefCell<AppIndex>>,
         on_open_explorer: Rc<dyn Fn(Location)>,
         on_open_run: Rc<dyn Fn(HWND)>,
+        previous_focus_override: Option<HWND>,
     ) {
         if register_window_class(START_MENU_CLASS, Some(start_menu_proc)).is_err() {
             return;
         }
 
+        // SAFETY: Remember invoking control so Escape returns focus cleanly (preserving across style switches).
+        let previous_focus = previous_focus_override.unwrap_or_else(|| unsafe { GetFocus() });
         let style = config.borrow().start_menu_style;
         let dpi = window_dpi(anchor_taskbar);
         let (base_w, base_h) = match style {
             StartMenuStyle::Win11 => (460, 540),
             StartMenuStyle::ClassicWin7 => (520, 560),
         };
-        let width = scale_dpi(base_w, dpi);
-        let height = scale_dpi(base_h, dpi);
-
+        let pm = primary_monitor_rect();
         let mut tb_rc = RECT::default();
         // SAFETY: Queries taskbar screen rect if anchor HWND is non-null.
         let has_tb = !anchor_taskbar.0.is_null()
             && unsafe { GetWindowRect(anchor_taskbar, &mut tb_rc) }.is_ok();
-        let (x, y) = if has_tb {
-            (tb_rc.left + 8, (tb_rc.top - height - 4).max(8))
+        let bottom_limit = if has_tb {
+            tb_rc.top - 4
         } else {
-            let pm = primary_monitor_rect();
-            (pm.left + 8, (pm.bottom - height - 56).max(8))
+            pm.bottom - 56
+        };
+        let max_h = (bottom_limit - pm.top - 8).max(scale_dpi(340, dpi));
+        let width = scale_dpi(base_w, dpi).min((pm.right - pm.left - 16).max(320));
+        let height = scale_dpi(base_h, dpi).min(max_h);
+
+        let (x, y) = if has_tb {
+            (tb_rc.left + 8, (tb_rc.top - height - 4).max(pm.top + 8))
+        } else {
+            (pm.left + 8, (bottom_limit - height).max(pm.top + 8))
         };
 
         let cls = to_wide(START_MENU_CLASS);
@@ -218,6 +252,8 @@ impl StartMenuWindow {
             )
         }) else {
             delete_font(font);
+            // SAFETY: Destroys partially constructed Start Menu window on failure.
+            let _ = unsafe { DestroyWindow(hwnd) };
             return;
         };
         apply_control_theme(search_edit, theme);
@@ -262,6 +298,8 @@ impl StartMenuWindow {
             )
         }) else {
             delete_font(font);
+            // SAFETY: Destroys partially constructed Start Menu window on failure.
+            let _ = unsafe { DestroyWindow(hwnd) };
             return;
         };
         apply_control_theme(results_list, theme);
@@ -297,8 +335,11 @@ impl StartMenuWindow {
             StartMenuStyle::ClassicWin7 => {
                 let right_w = scale_dpi(186, dpi);
                 let rx = width - right_w - pad;
-                let item_h = scale_dpi(34, dpi);
-                let gap = scale_dpi(5, dpi);
+                let style_y = height - btn_h * 2 - pad * 2 - 4;
+                let avail_places = (style_y - pad - scale_dpi(6, dpi)).max(180);
+                let slot_h = (avail_places / 9).clamp(scale_dpi(22, dpi), scale_dpi(39, dpi));
+                let gap = scale_dpi(4, dpi).min((slot_h / 6).max(2));
+                let item_h = (slot_h - gap).max(scale_dpi(18, dpi));
                 let user_label =
                     std::env::var("USERNAME").unwrap_or_else(|_| "User Folder".to_string());
 
@@ -328,7 +369,6 @@ impl StartMenuWindow {
                 }
 
                 // Style toggle button above Shut down split bar.
-                let style_y = height - btn_h * 2 - pad * 2 - 4;
                 create_start_btn(
                     hwnd,
                     ID_START_SWITCH_STYLE,
@@ -375,6 +415,7 @@ impl StartMenuWindow {
         let state = Rc::new(RefCell::new(Self {
             hwnd,
             anchor_taskbar,
+            previous_focus,
             font,
             theme: *theme,
             style,
@@ -385,6 +426,7 @@ impl StartMenuWindow {
             on_open_explorer,
             on_open_run,
             displayed: Vec::new(),
+            in_modal: false,
         }));
         state.borrow_mut().refresh_results();
 
@@ -424,19 +466,23 @@ impl StartMenuWindow {
                         is_uwp: matches!(p.target, AppTarget::UwpAumid(_)),
                     })
                     .collect();
-                for e in idx.entries().iter().take(60) {
-                    if !list.iter().any(|p| p.display_name == e.display_name) {
-                        list.push(e.clone());
-                    }
-                }
+                let mut rest: Vec<AppEntry> = idx
+                    .entries()
+                    .iter()
+                    .filter(|e| !list.iter().any(|p| p.display_name == e.display_name))
+                    .cloned()
+                    .collect();
+                rest.sort_by(|a, b| explorer_core::natural_cmp(&a.display_name, &b.display_name));
+                list.extend(rest);
                 list
             } else {
-                idx.search(&query, 40).into_iter().cloned().collect()
+                idx.search(&query, 60).into_iter().cloned().collect()
             }
         };
 
-        // SAFETY: Resets and populates owned ListBox synchronously.
+        // SAFETY: Resets and populates owned ListBox synchronously without flickering.
         unsafe {
+            let _ = SendMessageW(self.results_list, WM_SETREDRAW, WPARAM(0), LPARAM(0));
             let _ = SendMessageW(self.results_list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
             for entry in &entries {
                 let label = if entry.is_uwp {
@@ -455,6 +501,8 @@ impl StartMenuWindow {
             if !entries.is_empty() {
                 let _ = SendMessageW(self.results_list, LB_SETCURSEL, WPARAM(0), LPARAM(0));
             }
+            let _ = SendMessageW(self.results_list, WM_SETREDRAW, WPARAM(1), LPARAM(0));
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.results_list, None, true);
         }
         self.displayed = entries;
     }
@@ -556,14 +604,21 @@ pub fn handle_start_menu_key(msg: &MSG) -> bool {
         }
     }
     if vk == VK_ESCAPE.0 {
-        // SAFETY: Closes Start Menu on Escape; no `RefCell` borrow held.
-        let _ = unsafe { DestroyWindow(start_hwnd) };
+        close_start_menu(start_hwnd);
         return true;
     }
     if vk == VK_DOWN.0 && focused == search_edit {
         // SAFETY: Moves keyboard focus from search box into results list.
         let _ = unsafe { SetFocus(results_list) };
         return true;
+    }
+    if vk == VK_UP.0 && focused == results_list {
+        // SAFETY: Returns keyboard focus to search box when pressing Up on the first result.
+        let sel = unsafe { SendMessageW(results_list, LB_GETCURSEL, WPARAM(0), LPARAM(0)) }.0;
+        if sel <= 0 {
+            let _ = unsafe { SetFocus(search_edit) };
+            return true;
+        }
     }
     if vk == VK_RETURN.0 {
         if focused == search_edit || focused == results_list {
@@ -575,43 +630,84 @@ pub fn handle_start_menu_key(msg: &MSG) -> bool {
         return true;
     }
     if vk == VK_APPS.0 || (shift && vk == VK_F10.0) {
-        show_item_context_menu_modal(&state_rc);
+        show_item_context_menu_modal(&state_rc, true);
         return true;
     }
     false
 }
 
+fn close_start_menu(start_hwnd: HWND) {
+    let prev = clone_start_state(start_hwnd)
+        .and_then(|s| {
+            let mut m = s.try_borrow_mut().ok()?;
+            m.in_modal = true;
+            Some(m.previous_focus)
+        })
+        .unwrap_or_default();
+    // SAFETY: Closes Start Menu explicitly (without recording taskbar deactivation) and restores focus.
+    unsafe {
+        let _ = DestroyWindow(start_hwnd);
+        if !prev.0.is_null() && IsWindow(prev).as_bool() {
+            let _ = SetFocus(prev);
+        }
+    }
+}
+
 fn launch_selected_and_close(state_rc: &Rc<RefCell<StartMenuWindow>>, as_admin: bool) {
-    let info = state_rc
-        .try_borrow()
-        .ok()
-        .and_then(|m| Some((m.hwnd, m.selected_entry()?.clone())));
-    let Some((hwnd, entry)) = info else {
+    let (hwnd, entry_opt) = match state_rc.try_borrow() {
+        Ok(m) => (m.hwnd, m.selected_entry().cloned()),
+        Err(_) => return,
+    };
+    let Some(entry) = entry_opt else {
+        UiaAnnouncer::announce(hwnd, "No matching app found to launch.");
         return;
     };
-    match entry.target {
+    let res = match entry.target {
         AppTarget::Win32Path(path) => {
             let verb = as_admin.then_some("runas");
-            let _ = shell_execute(hwnd, &path, verb, None);
+            shell_execute(hwnd, &path, verb, None)
         }
-        AppTarget::UwpAumid(aumid) => {
-            let _ = activate_uwp_app(&aumid);
-        }
+        AppTarget::UwpAumid(aumid) => activate_uwp_app(&aumid).map(|_| ()),
+    };
+    if let Err(err) = res {
+        UiaAnnouncer::announce(
+            hwnd,
+            &format!("Could not launch {}. {err}", entry.display_name),
+        );
+        return;
     }
     // SAFETY: Closes Start Menu after launching app; no `RefCell` borrow held.
     let _ = unsafe { DestroyWindow(hwnd) };
 }
 
-fn show_item_context_menu_modal(state_rc: &Rc<RefCell<StartMenuWindow>>) {
+fn anchor_point_for_control(hwnd: HWND, from_keyboard: bool) -> POINT {
+    let mut pt = POINT::default();
+    if from_keyboard {
+        let mut rc = RECT::default();
+        // SAFETY: Anchors keyboard-opened popup menus near the focused control for screen-reader users.
+        if unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok() {
+            return POINT {
+                x: rc.left + 8,
+                y: rc.top + ((rc.bottom - rc.top) / 2).max(8),
+            };
+        }
+    }
+    // SAFETY: Fallback to mouse pointer position.
+    let _ = unsafe { GetCursorPos(&mut pt) };
+    pt
+}
+
+fn show_item_context_menu_modal(state_rc: &Rc<RefCell<StartMenuWindow>>, from_keyboard: bool) {
     let snapshot = state_rc.try_borrow().ok().and_then(|m| {
         Some((
             m.hwnd,
+            m.results_list,
             m.selected_entry()?.clone(),
             Rc::clone(&m.config),
             Rc::clone(&m.on_open_explorer),
         ))
     });
-    let Some((hwnd, entry, config, on_open_explorer)) = snapshot else {
+    let Some((hwnd, results_list, entry, config, on_open_explorer)) = snapshot else {
         return;
     };
     // SAFETY: Creates temporary popup menu destroyed below.
@@ -630,10 +726,12 @@ fn show_item_context_menu_modal(state_rc: &Rc<RefCell<StartMenuWindow>>) {
         let _ = unsafe { AppendMenuW(menu, MF_STRING, id, PCWSTR(w.as_ptr())) };
     }
 
-    let mut pt = POINT::default();
-    // SAFETY: Displays popup menu at cursor and cleans up handle; no `RefCell` borrow held.
+    let pt = anchor_point_for_control(results_list, from_keyboard);
+    if let Ok(mut m) = state_rc.try_borrow_mut() {
+        m.in_modal = true;
+    }
+    // SAFETY: Displays popup menu and cleans up handle; no `RefCell` borrow held.
     let cmd = unsafe {
-        let _ = GetCursorPos(&mut pt);
         let sel = TrackPopupMenuEx(
             menu,
             (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
@@ -645,6 +743,9 @@ fn show_item_context_menu_modal(state_rc: &Rc<RefCell<StartMenuWindow>>) {
         let _ = DestroyMenu(menu);
         sel.0 as usize
     };
+    if let Ok(mut m) = state_rc.try_borrow_mut() {
+        m.in_modal = false;
+    }
 
     match cmd {
         1 => launch_selected_and_close(state_rc, false),
@@ -659,34 +760,44 @@ fn show_item_context_menu_modal(state_rc: &Rc<RefCell<StartMenuWindow>>) {
             }
         }
         4 => {
-            let mut cfg = config.borrow_mut();
-            if !cfg.start_pins.iter().any(|p| p.name == entry.display_name) {
-                cfg.start_pins.push(PinnedApp {
+            let mut updated = config.borrow().clone();
+            if !updated
+                .start_pins
+                .iter()
+                .any(|p| p.name == entry.display_name)
+            {
+                updated.start_pins.push(PinnedApp {
                     name: entry.display_name,
                     target: entry.target,
                 });
-                let _ = cfg.save(&AppConfig::default_config_path());
+                if crate::preferences::save(hwnd, &updated) {
+                    *config.borrow_mut() = updated;
+                    UiaAnnouncer::announce(hwnd, "Pinned to Start");
+                }
             }
         }
         5 => {
-            let mut cfg = config.borrow_mut();
-            if !cfg
+            let mut updated = config.borrow().clone();
+            if !updated
                 .taskbar_pins
                 .iter()
                 .any(|p| p.name == entry.display_name)
             {
-                cfg.taskbar_pins.push(PinnedApp {
+                updated.taskbar_pins.push(PinnedApp {
                     name: entry.display_name,
                     target: entry.target,
                 });
-                let _ = cfg.save(&AppConfig::default_config_path());
+                if crate::preferences::save(hwnd, &updated) {
+                    *config.borrow_mut() = updated;
+                    UiaAnnouncer::announce(hwnd, "Pinned to Taskbar");
+                }
             }
         }
         _ => {}
     }
 }
 
-fn show_power_menu_modal(hwnd: HWND) {
+fn show_power_menu_modal(state_rc: &Rc<RefCell<StartMenuWindow>>, hwnd: HWND) {
     // SAFETY: Creates temporary accessible Power popup menu.
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
         return;
@@ -702,10 +813,15 @@ fn show_power_menu_modal(hwnd: HWND) {
         // SAFETY: Appends power option to owned menu.
         let _ = unsafe { AppendMenuW(menu, MF_STRING, id, PCWSTR(w.as_ptr())) };
     }
-    let mut pt = POINT::default();
+    // SAFETY: Anchor near the focused Power button so keyboard activation stays next to it.
+    let focused = unsafe { GetFocus() };
+    let anchor_hwnd = if focused.0.is_null() { hwnd } else { focused };
+    let pt = anchor_point_for_control(anchor_hwnd, !focused.0.is_null());
+    if let Ok(mut m) = state_rc.try_borrow_mut() {
+        m.in_modal = true;
+    }
     // SAFETY: Shows Power popup menu and frees menu handle; no `RefCell` borrow held.
     let cmd = unsafe {
-        let _ = GetCursorPos(&mut pt);
         let sel = TrackPopupMenuEx(
             menu,
             (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
@@ -735,6 +851,9 @@ fn show_power_menu_modal(hwnd: HWND) {
         }
         _ => {}
     }
+    if let Ok(mut m) = state_rc.try_borrow_mut() {
+        m.in_modal = false;
+    }
 }
 
 unsafe extern "system" fn start_menu_proc(
@@ -760,6 +879,22 @@ unsafe extern "system" fn start_menu_proc(
 
     if let Some(state_rc) = clone_start_state(hwnd) {
         match msg {
+            WM_ACTIVATE if (wparam.0 & 0xFFFF) == 0 => {
+                // Auto-dismiss when the user clicks outside Start Menu, unless a submenu/confirm is open.
+                let info = state_rc
+                    .try_borrow()
+                    .ok()
+                    .and_then(|m| (!m.in_modal).then_some(m.anchor_taskbar));
+                if let Some(anchor_tb) = info {
+                    if !anchor_tb.0.is_null() && lparam.0 == anchor_tb.0 as isize {
+                        LAST_DEACTIVATED_TO_TASKBAR
+                            .with(|c| *c.borrow_mut() = Some((Instant::now(), anchor_tb)));
+                    }
+                    // SAFETY: Closes inactive Start Menu popup so it never stays stuck on top.
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                    return LRESULT(0);
+                }
+            }
             WM_SETFOCUS => {
                 if let Ok(menu) = state_rc.try_borrow() {
                     // SAFETY: Moves Start Menu focus into Search Edit for immediate typing/screen-reader speech.
@@ -797,27 +932,31 @@ unsafe extern "system" fn start_menu_proc(
                     return LRESULT(0);
                 }
                 match id {
-                    ID_START_POWER => show_power_menu_modal(hwnd),
+                    ID_START_POWER => show_power_menu_modal(&state_rc, hwnd),
                     ID_START_SWITCH_STYLE => {
-                        let next_args = state_rc.try_borrow().ok().map(|m| {
+                        let next_args = state_rc.try_borrow_mut().ok().and_then(|mut m| {
                             let next = match m.style {
                                 StartMenuStyle::Win11 => StartMenuStyle::ClassicWin7,
                                 StartMenuStyle::ClassicWin7 => StartMenuStyle::Win11,
                             };
-                            {
-                                let mut cfg = m.config.borrow_mut();
-                                cfg.start_menu_style = next;
-                                let _ = cfg.save(&AppConfig::default_config_path());
+                            let mut updated = m.config.borrow().clone();
+                            updated.start_menu_style = next;
+                            if !crate::preferences::save(hwnd, &updated) {
+                                return None;
                             }
-                            (
+                            *m.config.borrow_mut() = updated;
+                            m.in_modal = true;
+                            Some((
                                 m.anchor_taskbar,
+                                m.previous_focus,
                                 Rc::clone(&m.config),
                                 Rc::clone(&m.app_index),
                                 Rc::clone(&m.on_open_explorer),
                                 Rc::clone(&m.on_open_run),
-                            )
+                            ))
                         });
-                        if let Some((anchor, cfg, idx, open_exp, open_run)) = next_args {
+                        if let Some((anchor, prev_focus, cfg, idx, open_exp, open_run)) = next_args
+                        {
                             // SAFETY: Closes current Start Menu and reopens in newly selected style; no borrow held.
                             let _ = unsafe { DestroyWindow(hwnd) };
                             let fresh_theme = detect_theme();
@@ -828,17 +967,20 @@ unsafe extern "system" fn start_menu_proc(
                                 idx,
                                 open_exp,
                                 open_run,
+                                Some(prev_focus),
                             );
                         }
                     }
-                    ID_START_SHUTDOWN_DIRECT
-                        if confirm_destructive_action(
-                            hwnd,
-                            "Shut Down",
-                            "Shut down Windows now?",
-                        ) =>
-                    {
-                        let _ = execute_power_action(PowerAction::Shutdown);
+                    ID_START_SHUTDOWN_DIRECT => {
+                        if let Ok(mut m) = state_rc.try_borrow_mut() {
+                            m.in_modal = true;
+                        }
+                        if confirm_destructive_action(hwnd, "Shut Down", "Shut down Windows now?") {
+                            let _ = execute_power_action(PowerAction::Shutdown);
+                        }
+                        if let Ok(mut m) = state_rc.try_borrow_mut() {
+                            m.in_modal = false;
+                        }
                     }
                     ID_PLACE_USER | ID_PLACE_DOCS | ID_PLACE_DOWNLOADS | ID_PLACE_PICTURES
                     | ID_PLACE_MUSIC | ID_PLACE_COMPUTER => {

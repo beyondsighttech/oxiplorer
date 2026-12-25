@@ -13,6 +13,35 @@ use explorer_core::ops::{FileOpBackend, StdFsOpBackend, UndoStack};
 use explorer_core::{SortColumn, SortDirection, SortSpec};
 
 #[test]
+fn drive_arguments_always_open_the_root_not_the_drive_working_directory() {
+    for arg in [
+        "d:",
+        "d:\"",
+        "/root,d:",
+        "/e,\"d:\"",
+        "/select,d:",
+        "/select,D:\"",
+    ] {
+        assert_eq!(
+            parse_cli_args(["oxiplorer.exe", arg].map(String::from)),
+            CliCommand::Open {
+                location: Some(PathBuf::from(r"D:\")),
+                select: None,
+                new_window: false,
+                synthetic_1m: false,
+            },
+            "{arg}"
+        );
+    }
+    let CliCommand::Open { location, .. } =
+        parse_cli_args(["oxiplorer.exe", "D:relative"].map(String::from))
+    else {
+        panic!()
+    };
+    assert_eq!(location, Some(PathBuf::from("D:relative")));
+}
+
+#[test]
 fn test_tab_manager_history_and_up() {
     let mut tabs = TabManager::new(Location::Path(PathBuf::from(r"C:\a\b")));
     assert_eq!(tabs.tabs().len(), 1);
@@ -204,6 +233,26 @@ fn test_cli_parse_select_quotes_commas_and_clsid_delegation() {
     assert_eq!(
         parse_cli_args(["oxiplorer.exe", "--check-update"].map(String::from)),
         CliCommand::CheckUpdate
+    );
+    // Windows Drive\shell\open\command passes `"D:\"` which CommandLineToArgvW turns into `D:"`,
+    // and bare `d:` must resolve to `D:\`.
+    assert_eq!(
+        parse_cli_args(["oxiplorer.exe", "D:\""].map(String::from)),
+        CliCommand::Open {
+            location: Some(PathBuf::from(r"D:\")),
+            select: None,
+            new_window: false,
+            synthetic_1m: false,
+        }
+    );
+    assert_eq!(
+        parse_cli_args(["oxiplorer.exe", "d:"].map(String::from)),
+        CliCommand::Open {
+            location: Some(PathBuf::from(r"D:\")),
+            select: None,
+            new_window: false,
+            synthetic_1m: false,
+        }
     );
 
     let synth =
@@ -412,4 +461,75 @@ fn walk_find_ci(root: &std::path::Path, target_name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[test]
+fn saving_settings_preserves_other_files_in_the_configuration_directory() {
+    let profile = tempfile::tempdir().unwrap();
+    let path = profile.path().join("config.json");
+    let unrelated = profile.path().join("config.json.tmp");
+    fs::write(&unrelated, b"another writer").unwrap();
+    AppConfig::default().save(&path).unwrap();
+    assert_eq!(fs::read(unrelated).unwrap(), b"another writer");
+    let next = AppConfig {
+        show_extensions: false,
+        ..Default::default()
+    };
+    next.save(&path).unwrap();
+    assert_eq!(AppConfig::load(&path), next);
+}
+
+#[test]
+fn archive_creation_never_truncates_existing_files_or_publishes_on_cancel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("data.txt");
+    let zip = tmp.path().join("data.zip");
+    fs::write(&source, b"original").unwrap();
+    fs::write(&zip, b"existing archive").unwrap();
+    let cancel = AtomicBool::new(false);
+    for destination in [&zip, &source] {
+        assert!(compress_to_zip(
+            std::slice::from_ref(&source),
+            destination,
+            &cancel,
+            &mut |_, _| {}
+        )
+        .is_err());
+    }
+    assert_eq!(fs::read(&source).unwrap(), b"original");
+    assert_eq!(fs::read(&zip).unwrap(), b"existing archive");
+    let cancelled = tmp.path().join("cancelled.zip");
+    assert!(
+        compress_to_zip(&[source], &cancelled, &cancel, &mut |_, _| {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        })
+        .is_err()
+    );
+    assert!(!cancelled.exists());
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn zip_extract_keeps_existing_files_untouched_and_avoids_partial_results() {
+    let tmp = tempfile::tempdir().unwrap();
+    let one = tmp.path().join("first.txt");
+    let two = tmp.path().join("second.txt");
+    let zip = tmp.path().join("files.zip");
+    fs::write(&one, b"first").unwrap();
+    fs::write(&two, b"second").unwrap();
+    let cancel = AtomicBool::new(false);
+    compress_to_zip(&[one, two], &zip, &cancel, &mut |_, _| {}).unwrap();
+    let dest = tmp.path().join("extracted");
+    fs::create_dir(&dest).unwrap();
+    let existing = dest.join("second.txt");
+    fs::write(&existing, b"keep").unwrap();
+    assert!(extract_zip(&zip, &dest, &cancel, &mut |_, _| {}).is_err());
+    assert_eq!(fs::read(existing).unwrap(), b"keep");
+    assert!(!dest.join("first.txt").exists());
+    let empty = tmp.path().join("empty");
+    assert!(extract_zip(&zip, &empty, &cancel, &mut |_, _| {
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    })
+    .is_err());
+    assert!(!empty.join("first.txt").exists());
 }

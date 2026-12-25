@@ -8,7 +8,7 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GHND};
 use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_MOVE};
 use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
 
@@ -47,6 +47,30 @@ pub fn clipboard_copy_files(owner: HWND, paths: &[PathBuf], effect: DropEffect) 
         return Ok(());
     }
 
+    let payload = allocate_hdrop(paths)?;
+    let _guard = ClipboardGuard::open(owner)?;
+    // SAFETY: Only clear the clipboard after successfully building the replacement.
+    unsafe {
+        EmptyClipboard()?;
+        SetClipboardData(u32::from(CF_HDROP.0), HANDLE(payload.0 .0))?;
+    }
+    // SetClipboardData transferred ownership to Windows.
+    std::mem::forget(payload);
+
+    set_drop_effect(effect);
+    Ok(())
+}
+
+struct DropPayload(HGLOBAL);
+
+impl Drop for DropPayload {
+    fn drop(&mut self) {
+        // SAFETY: Own the allocation until Windows takes it via SetClipboardData.
+        let _ = unsafe { GlobalFree(self.0) };
+    }
+}
+
+fn allocate_hdrop(paths: &[PathBuf]) -> Win32Result<DropPayload> {
     let mut wide_list: Vec<u16> = Vec::new();
     for p in paths {
         let mut w = os_to_wide(p.as_os_str());
@@ -57,17 +81,13 @@ pub fn clipboard_copy_files(owner: HWND, paths: &[PathBuf], effect: DropEffect) 
     let header_size = std::mem::size_of::<DROPFILES>();
     let total_bytes = header_size + wide_list.len() * std::mem::size_of::<u16>();
 
-    let _guard = ClipboardGuard::open(owner)?;
-    // SAFETY: Clipboard is open and owned by this thread.
-    unsafe { EmptyClipboard() }?;
-
     // SAFETY: Allocates movable zero-initialized global memory for `DROPFILES` + UTF-16 paths.
-    let hdrop_mem = unsafe { GlobalAlloc(GHND, total_bytes) }?;
+    let payload = DropPayload(unsafe { GlobalAlloc(GHND, total_bytes) }?);
+    let hdrop_mem = payload.0;
     // SAFETY: Locks `hdrop_mem` and writes header + UTF-16 buffer within exact allocated bounds.
     unsafe {
         let ptr = GlobalLock(hdrop_mem).cast::<u8>();
         if ptr.is_null() {
-            let _ = GlobalFree(hdrop_mem);
             return Err(Win32Error::InvalidInput("GlobalLock failed".to_string()));
         }
         let header = DROPFILES {
@@ -83,13 +103,11 @@ pub fn clipboard_copy_files(owner: HWND, paths: &[PathBuf], effect: DropEffect) 
             wide_list.len() * std::mem::size_of::<u16>(),
         );
         let _ = GlobalUnlock(hdrop_mem);
-
-        if SetClipboardData(u32::from(CF_HDROP.0), HANDLE(hdrop_mem.0)).is_err() {
-            let _ = GlobalFree(hdrop_mem);
-            return Err(Win32Error::Windows(windows::core::Error::from_win32()));
-        }
     }
+    Ok(payload)
+}
 
+fn set_drop_effect(effect: DropEffect) {
     // Also set "Preferred DropEffect" DWORD so Cut vs Copy interoperates with Windows Explorer.
     let fmt_name = to_wide("Preferred DropEffect");
     // SAFETY: Registers or retrieves standard Windows shell clipboard format ID.
@@ -115,8 +133,6 @@ pub fn clipboard_copy_files(owner: HWND, paths: &[PathBuf], effect: DropEffect) 
             }
         }
     }
-
-    Ok(())
 }
 
 /// Reads `CF_HDROP` file paths and `"Preferred DropEffect"` from the Windows clipboard.
@@ -147,7 +163,9 @@ pub fn clipboard_read_files(owner: HWND) -> Win32Result<Option<(Vec<PathBuf>, Dr
     if fmt_id != 0 {
         // SAFETY: Retrieves 4-byte preferred drop effect DWORD owned by clipboard.
         if let Ok(eff_h) = unsafe { GetClipboardData(fmt_id) } {
-            if !eff_h.0.is_null() {
+            if !eff_h.0.is_null()
+                && unsafe { GlobalSize(HGLOBAL(eff_h.0)) } >= std::mem::size_of::<u32>()
+            {
                 unsafe {
                     let ptr = GlobalLock(HGLOBAL(eff_h.0)).cast::<u32>();
                     if !ptr.is_null() {
@@ -213,4 +231,19 @@ pub fn extract_hdrop_paths(hdrop: HDROP) -> Vec<PathBuf> {
         }
     }
     paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hdrop_payload_roundtrips_through_windows_without_touching_the_clipboard() {
+        let paths = vec![
+            PathBuf::from(r"C:\test files\एक.txt"),
+            PathBuf::from(r"D:\sample.pdf"),
+        ];
+        let payload = allocate_hdrop(&paths).unwrap();
+        assert_eq!(extract_hdrop_paths(HDROP(payload.0 .0)), paths);
+    }
 }

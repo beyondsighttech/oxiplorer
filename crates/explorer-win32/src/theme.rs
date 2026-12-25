@@ -107,7 +107,35 @@ pub fn detect_theme() -> ThemeState {
 ///
 /// Strictly skips custom DWM overrides when High Contrast is active.
 pub fn apply_window_theme(hwnd: HWND, theme: &ThemeState, use_mica: bool) {
-    if hwnd.0.is_null() || theme.high_contrast {
+    if hwnd.0.is_null() {
+        return;
+    }
+
+    if theme.high_contrast {
+        // Clear custom DWM dark mode and Mica backdrop so live High Contrast toggles take effect immediately.
+        let dark_off: i32 = 0;
+        // SAFETY: `dark_off` is a 4-byte `BOOL` matching `DWMWA_USE_IMMERSIVE_DARK_MODE`.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&dark_off as *const i32).cast::<c_void>(),
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+        if use_mica {
+            // DWMSBT_NONE = 1 clears Mica backdrop on Win 11 22H2+.
+            let backdrop = DWM_SYSTEMBACKDROP_TYPE(1);
+            // SAFETY: `backdrop` is a 4-byte `DWM_SYSTEMBACKDROP_TYPE` value.
+            let _ = unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    std::ptr::from_ref(&backdrop).cast::<c_void>(),
+                    std::mem::size_of_val(&backdrop) as u32,
+                )
+            };
+        }
         return;
     }
 
@@ -150,9 +178,14 @@ pub fn apply_window_theme(hwnd: HWND, theme: &ThemeState, use_mica: bool) {
 
 /// Applies Explorer visual theme (`"DarkMode_Explorer"` / `"Explorer"`) to a child Win32 control.
 ///
-/// No-op under Windows High Contrast so system contrast visuals remain intact.
+/// Resets custom visual styles under Windows High Contrast so system contrast colors take effect.
 pub fn apply_control_theme(hwnd: HWND, theme: &ThemeState) {
-    if hwnd.0.is_null() || theme.high_contrast {
+    if hwnd.0.is_null() {
+        return;
+    }
+    if theme.high_contrast {
+        // SAFETY: `hwnd` is non-null; passing NULL restores default High Contrast theming.
+        let _ = unsafe { SetWindowTheme(hwnd, PCWSTR::null(), PCWSTR::null()) };
         return;
     }
     let name = if theme.dark_mode {
@@ -165,11 +198,9 @@ pub fn apply_control_theme(hwnd: HWND, theme: &ThemeState) {
 }
 
 /// Enables dark Win32 context menus via optional `uxtheme.dll` ordinals #135/#136 (Win10 1903+).
-/// Silently falls back if unavailable or under High Contrast.
+/// Resets to default/light when High Contrast is active.
 pub fn init_app_dark_mode_menus(dark: bool) {
-    if is_high_contrast() {
-        return;
-    }
+    let allow_dark = dark && !is_high_contrast();
     let dll = to_wide("uxtheme.dll");
     // SAFETY: Loading system `uxtheme.dll` and resolving documented Win10/11 dark-mode ordinals
     // #135 (`SetPreferredAppMode`) and #136 (`FlushMenuThemes`) with null checks.
@@ -180,8 +211,8 @@ pub fn init_app_dark_mode_menus(dark: bool) {
         if let Some(proc_135) = GetProcAddress(module, PCSTR(135usize as *const u8)) {
             type SetPreferredAppModeFn = unsafe extern "system" fn(i32) -> i32;
             let func: SetPreferredAppModeFn = std::mem::transmute(proc_135);
-            // AllowDark = 1, ForceLight/Default = 0
-            let _ = func(if dark { 1 } else { 0 });
+            // AllowDark = 1, Default = 0
+            let _ = func(i32::from(allow_dark));
         }
         if let Some(proc_136) = GetProcAddress(module, PCSTR(136usize as *const u8)) {
             type FlushMenuThemesFn = unsafe extern "system" fn();

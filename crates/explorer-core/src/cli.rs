@@ -113,42 +113,32 @@ pub fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> CliCommand {
                 i += 1;
                 continue;
             }
-            "/select" | "/select," => {
-                if let Some(next) = items.get(i + 1) {
-                    let target = strip_surrounding_quotes(next.trim());
-                    if is_virtual_clsid(target) {
-                        return CliCommand::DelegateClsid(target.to_string());
-                    }
-                    if !target.is_empty() {
-                        let pb = PathBuf::from(target);
-                        location = pb
-                            .parent()
-                            .map(PathBuf::from)
-                            .filter(|p| !p.as_os_str().is_empty());
-                        select = Some(pb);
-                    }
-                    i += 2;
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
             _ => {}
         }
 
-        // Handle combined `/select,<path>` or `/e,<path>` or `/root,<path>`.
-        if let Some(rest) = strip_prefix_ascii_ci(raw, "/select,") {
-            let target = strip_surrounding_quotes(rest.trim());
-            if is_virtual_clsid(target) {
-                return CliCommand::DelegateClsid(target.to_string());
+        let select_target = if matches!(lower.as_str(), "/select" | "/select,") {
+            i += 1;
+            Some(items.get(i).map_or("", String::as_str))
+        } else {
+            strip_prefix_ascii_ci(raw, "/select,")
+        };
+        if let Some(rest) = select_target {
+            let target = normalize_drive_input(rest);
+            if is_virtual_clsid(&target) {
+                return CliCommand::DelegateClsid(target);
             }
             if !target.is_empty() {
                 let pb = PathBuf::from(target);
-                location = pb
-                    .parent()
-                    .map(PathBuf::from)
-                    .filter(|p| !p.as_os_str().is_empty());
-                select = Some(pb);
+                if pb.has_root() && pb.parent().is_none() {
+                    location = Some(pb);
+                    select = None;
+                } else {
+                    location = pb
+                        .parent()
+                        .map(PathBuf::from)
+                        .filter(|p| !p.as_os_str().is_empty());
+                    select = Some(pb);
+                }
             }
             i += 1;
             continue;
@@ -157,9 +147,9 @@ pub fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> CliCommand {
         if let Some(rest) =
             strip_prefix_ascii_ci(raw, "/e,").or_else(|| strip_prefix_ascii_ci(raw, "/root,"))
         {
-            let target = strip_surrounding_quotes(rest.trim());
-            if is_virtual_clsid(target) {
-                return CliCommand::DelegateClsid(target.to_string());
+            let target = normalize_drive_input(rest);
+            if is_virtual_clsid(&target) {
+                return CliCommand::DelegateClsid(target);
             }
             if !target.is_empty() {
                 location = Some(PathBuf::from(target));
@@ -168,9 +158,9 @@ pub fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> CliCommand {
             continue;
         }
 
-        let cleaned = strip_surrounding_quotes(raw);
-        if is_virtual_clsid(cleaned) {
-            return CliCommand::DelegateClsid(cleaned.to_string());
+        let cleaned = normalize_drive_input(raw);
+        if is_virtual_clsid(&cleaned) {
+            return CliCommand::DelegateClsid(cleaned);
         }
 
         if !cleaned.is_empty() && !cleaned.starts_with("--") {
@@ -196,6 +186,19 @@ fn strip_surrounding_quotes(s: &str) -> &str {
     s.strip_prefix('"')
         .and_then(|inner| inner.strip_suffix('"'))
         .unwrap_or(s)
+}
+
+/// Resolve a bare Windows drive to its root in the CLI, Run and address bar.
+/// A quoted root from a shell handler can arrive with a literal trailing quote.
+#[must_use]
+pub fn normalize_drive_input(raw: &str) -> String {
+    let path = strip_surrounding_quotes(raw.trim()).trim_end_matches('"');
+    match path.as_bytes() {
+        [drive, b':'] | [drive, b':', b'\\' | b'/'] if drive.is_ascii_alphabetic() => {
+            format!("{}:\\", char::from(drive.to_ascii_uppercase()))
+        }
+        _ => path.to_owned(),
+    }
 }
 
 fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {

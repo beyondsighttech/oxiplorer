@@ -33,7 +33,13 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked -- --test-threads=1 --skip stress_1m_virtual
+
+      - name: Run 1M virtual stress benchmark (release)
+        run: cargo test -p explorer-core --release --locked --test stress_1m -- --nocapture
+
+      - name: Check copy and cut on the disposable runner clipboard
+        run: cargo test -p explorer-win32 --locked --test task8_win32_controls test_clipboard_hdrop_roundtrip -- --ignored --exact
 
       - name: Build release binary
         run: cargo build --release

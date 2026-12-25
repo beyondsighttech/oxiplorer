@@ -33,7 +33,7 @@ jobs:
           "version=$version" >> $env:GITHUB_OUTPUT
 
       - name: Run tests
-        run: cargo test --workspace -- --test-threads=1 --skip stress_1m_virtual --skip test_uia_
+        run: cargo test --workspace --locked -- --test-threads=1 --skip stress_1m_virtual
 
       - name: Build release binary
         run: cargo build --release

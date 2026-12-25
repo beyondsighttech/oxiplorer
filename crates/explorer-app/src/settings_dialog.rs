@@ -16,18 +16,29 @@ use explorer_win32::window::{
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, GetKeyState, SetFocus, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDlgCtrlID, GetMessageW,
-    GetNextDlgTabItem, GetWindowLongPtrW, GetWindowRect, IsChild, IsWindow, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, BM_CLICK, BM_GETCHECK,
-    BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
-    CB_SETCURSEL, GWLP_USERDATA, HMENU, MSG, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CLOSE, WM_COMMAND, WM_KEYDOWN, WM_NCDESTROY, WM_SETFOCUS, WM_SETFONT, WS_CAPTION, WS_CHILD,
-    WS_EX_CONTROLPARENT, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowRect, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
+    BS_DEFPUSHBUTTON, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, GWLP_USERDATA,
+    HMENU, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_NCDESTROY,
+    WM_SETFOCUS, WM_SETFONT, WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT, WS_POPUP, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
+
+pub fn start_style_action(style: StartMenuStyle) -> &'static str {
+    match style {
+        StartMenuStyle::Win11 => "Switch to Classic &Windows 7 Start menu",
+        StartMenuStyle::ClassicWin7 => "Switch to &Windows 11 Start menu",
+    }
+}
+
+pub fn taskbar_style_action(style: TaskbarStyle) -> &'static str {
+    match style {
+        TaskbarStyle::Standard => "Turn on &uncluttered taskbar",
+        TaskbarStyle::Uncluttered => "Turn off &uncluttered taskbar",
+    }
+}
 
 const SETTINGS_DLG_CLASS: &str = "OxiPlorerSettingsDialog";
 
@@ -46,6 +57,7 @@ const ID_SET_TB_CLOCK: usize = 7318;
 const ID_SET_TB_SHOW_DESK: usize = 7319;
 const ID_SET_SHOW_HIDDEN: usize = 7320;
 const ID_SET_SHOW_EXT: usize = 7321;
+const ID_SET_CHECK_UPDATES: usize = 7322;
 const ID_SET_SAVE: usize = 7330;
 const ID_SET_CANCEL: usize = 7331;
 
@@ -67,6 +79,7 @@ struct SettingsDlgState {
     chk_tb_show_desk: HWND,
     chk_show_hidden: HWND,
     chk_show_ext: HWND,
+    chk_check_updates: HWND,
     base_cfg: AppConfig,
     result: Option<AppConfig>,
     done: bool,
@@ -81,7 +94,7 @@ pub fn show_settings_dialog(owner: HWND, current: &AppConfig) -> Option<AppConfi
     let theme = detect_theme();
     let dpi = window_dpi(owner);
     let w = scale_dpi(540, dpi);
-    let h = scale_dpi(520, dpi);
+    let h = scale_dpi(536, dpi);
     let (x, y) = center_over_owner(owner, w, h);
 
     let cls = to_wide(SETTINGS_DLG_CLASS);
@@ -304,7 +317,17 @@ pub fn show_settings_dialog(owner: HWND, current: &AppConfig) -> Option<AppConfi
         &theme,
         font,
     )?;
-    cy += row_h + scale_dpi(22, dpi);
+    cy += row_h + scale_dpi(2, dpi);
+    let chk_check_updates = create_checkbox(
+        hwnd,
+        ID_SET_CHECK_UPDATES,
+        "Check GitHub for &updates on startup (once a day)",
+        current.check_updates_on_start,
+        (pad, cy, full_w, row_h),
+        &theme,
+        font,
+    )?;
+    cy += row_h + scale_dpi(14, dpi);
 
     let btn_w = scale_dpi(100, dpi);
     let btn_h = scale_dpi(30, dpi);
@@ -347,6 +370,7 @@ pub fn show_settings_dialog(owner: HWND, current: &AppConfig) -> Option<AppConfi
         chk_tb_show_desk,
         chk_show_hidden,
         chk_show_ext,
+        chk_check_updates,
         base_cfg: current.clone(),
         result: None,
         done: false,
@@ -360,7 +384,7 @@ pub fn show_settings_dialog(owner: HWND, current: &AppConfig) -> Option<AppConfi
         let _ = SetFocus(start_combo);
     }
 
-    run_modal_loop(
+    crate::dialogs::run_modal_loop(
         owner,
         hwnd,
         || state.borrow().done,
@@ -413,6 +437,7 @@ fn settings_commit(state: &Rc<RefCell<SettingsDlgState>>) {
         };
         updated.show_hidden = is_checked(s.chk_show_hidden);
         updated.show_extensions = is_checked(s.chk_show_ext);
+        updated.check_updates_on_start = is_checked(s.chk_check_updates);
         s.result = Some(updated);
         s.done = true;
         s.hwnd
@@ -492,69 +517,6 @@ unsafe extern "system" fn settings_dlg_proc(
     }
     // SAFETY: Standard default window procedure.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-}
-
-fn run_modal_loop<F, C>(owner: HWND, dlg: HWND, is_done: F, on_enter: C)
-where
-    F: Fn() -> bool,
-    C: Fn(),
-{
-    if !owner.0.is_null() {
-        // SAFETY: Disables owner window while modal dialog is active.
-        let _ = unsafe { EnableWindow(owner, false) };
-    }
-    let mut msg = MSG::default();
-    while !is_done() && unsafe { IsWindow(dlg) }.as_bool() {
-        // SAFETY: Standard Win32 modal dialog message pump.
-        let got = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) };
-        if got.0 <= 0 {
-            break;
-        }
-        if msg.message == WM_KEYDOWN
-            && (msg.hwnd == dlg || unsafe { IsChild(dlg, msg.hwnd) }.as_bool())
-        {
-            let vk = msg.wParam.0 as u16;
-            if vk == VK_ESCAPE.0 {
-                // SAFETY: Closes modal dialog on Escape.
-                let _ = unsafe { DestroyWindow(dlg) };
-                continue;
-            }
-            if vk == VK_TAB.0 {
-                // SAFETY: Moves keyboard focus across all WS_TABSTOP controls.
-                let shift = unsafe { (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 };
-                let focused = unsafe { GetFocus() };
-                if let Ok(next) = unsafe { GetNextDlgTabItem(dlg, focused, shift) } {
-                    if !next.0.is_null() {
-                        let _ = unsafe { SetFocus(next) };
-                        continue;
-                    }
-                }
-            }
-            if vk == VK_RETURN.0 {
-                // SAFETY: Activates focused Cancel button or saves settings on Enter.
-                let focused = unsafe { GetFocus() };
-                let id = unsafe { GetDlgCtrlID(focused) as usize };
-                if id == ID_SET_CANCEL {
-                    let _ = unsafe { SendMessageW(focused, BM_CLICK, WPARAM(0), LPARAM(0)) };
-                } else {
-                    on_enter();
-                }
-                continue;
-            }
-        }
-        // SAFETY: Standard Win32 message dispatch.
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            let _ = DispatchMessageW(&msg);
-        }
-    }
-    if !owner.0.is_null() {
-        // SAFETY: Re-enables owner window and restores foreground focus.
-        unsafe {
-            let _ = EnableWindow(owner, true);
-            let _ = SetForegroundWindow(owner);
-        }
-    }
 }
 
 fn center_over_owner(owner: HWND, w: i32, h: i32) -> (i32, i32) {

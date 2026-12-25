@@ -1,14 +1,16 @@
 //! Windows DPAPI key wrapping (`CryptProtectData` / `CryptUnprotectData`) and interactive
-//! Windows Hello / Windows PIN / Windows Password verification (`IUserConsentVerifierInterop`).
+//! Windows Hello consent. Windows handles all interactive verification.
 
 use std::ffi::c_void;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::Arc;
 
 use windows::core::{factory, HSTRING, PCWSTR};
-use windows::Foundation::{AsyncOperationCompletedHandler, AsyncStatus, IAsyncOperation};
+use windows::Foundation::{AsyncOperationCompletedHandler, IAsyncOperation};
 use windows::Security::Credentials::UI::{
     UserConsentVerificationResult, UserConsentVerifier, UserConsentVerifierAvailability,
 };
-use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, HWND, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL, HWND, WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
@@ -16,11 +18,11 @@ use windows::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
 use windows::Win32::System::WinRT::{
     IUserConsentVerifierInterop, RoInitialize, RoUninitialize, RO_INIT_SINGLETHREADED,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, SetForegroundWindow,
-    TranslateMessage, MSG, PM_REMOVE, QS_ALLINPUT,
+    DispatchMessageW, MsgWaitForMultipleObjects, PeekMessageW, PostQuitMessage, TranslateMessage,
+    MSG, PM_REMOVE, QS_ALLINPUT, WM_QUIT,
 };
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::window::to_wide;
 use crate::{Win32Error, Win32Result};
@@ -29,7 +31,7 @@ const VAULT_ENTROPY: &[u8] = b"OxiPlorer.WindowsPinVault.v1";
 
 /// Wraps `plaintext` (e.g. a 256-bit vault key) using Windows DPAPI for the current user account.
 pub fn dpapi_protect(plaintext: &[u8], description: &str) -> Win32Result<Vec<u8>> {
-    let mut in_buf = plaintext.to_vec();
+    let mut in_buf = Zeroizing::new(plaintext.to_vec());
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(in_buf.len())
             .map_err(|_| Win32Error::InvalidInput("blob too large".to_string()))?,
@@ -54,7 +56,9 @@ pub fn dpapi_protect(plaintext: &[u8], description: &str) -> Win32Result<Vec<u8>
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut out_blob,
         )?;
-        let result = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
+        let bytes = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
+        let result = bytes.to_vec();
+        bytes.zeroize();
         let _ = LocalFree(HLOCAL(out_blob.pbData.cast::<c_void>()));
         Ok(result)
     }
@@ -86,7 +90,9 @@ pub fn dpapi_unprotect(wrapped: &[u8]) -> Win32Result<Vec<u8>> {
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut out_blob,
         )?;
-        let result = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
+        let bytes = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
+        let result = bytes.to_vec();
+        bytes.zeroize();
         let _ = LocalFree(HLOCAL(out_blob.pbData.cast::<c_void>()));
         Ok(result)
     }
@@ -113,33 +119,6 @@ impl Drop for RoInitGuard {
     }
 }
 
-struct OwnerDisableGuard {
-    owner: HWND,
-}
-
-impl OwnerDisableGuard {
-    fn new(owner: HWND) -> Self {
-        if !owner.0.is_null() {
-            // SAFETY: Disables owner window while modal Windows Security verification is active.
-            let _ = unsafe { EnableWindow(owner, false) };
-        }
-        Self { owner }
-    }
-}
-
-impl Drop for OwnerDisableGuard {
-    fn drop(&mut self) {
-        if !self.owner.0.is_null() {
-            // SAFETY: Re-enables owner window and restores foreground focus when verification ends.
-            unsafe {
-                let _ = EnableWindow(self.owner, true);
-                let _ = SetForegroundWindow(self.owner);
-                let _ = SetFocus(self.owner);
-            }
-        }
-    }
-}
-
 /// Checks whether Windows Hello / Windows PIN verification is configured for this user.
 #[must_use]
 pub fn is_windows_pin_available() -> bool {
@@ -149,67 +128,77 @@ pub fn is_windows_pin_available() -> bool {
         .is_ok_and(|avail| avail == UserConsentVerifierAvailability::Available)
 }
 
-/// Prompts the native Windows Security / Windows Hello (PIN, fingerprint, face, or Windows
-/// Password) dialog anchored to `owner` via `IUserConsentVerifierInterop`.
-///
-/// Disables `owner` while pumping the Win32 message loop so the modal Windows Security prompt
-/// stays responsive and prevents re-entrant window actions mid-verification.
+/// Request Windows Hello consent for the current user only. A cancelled or unavailable
+/// verifier never authorizes access to an existing Windows Hello vault.
 pub fn verify_windows_pin(owner: HWND, prompt: &str) -> Win32Result<bool> {
     let _ro = RoInitGuard::init_sta();
-    let _owner_guard = OwnerDisableGuard::new(owner);
     let msg = HSTRING::from(prompt);
-
-    let op: IAsyncOperation<UserConsentVerificationResult> = if !owner.0.is_null() {
-        let interop: IUserConsentVerifierInterop =
-            factory::<UserConsentVerifier, IUserConsentVerifierInterop>()?;
-        // SAFETY: `owner` is a valid top-level HWND; `msg` is a valid `HSTRING`.
-        unsafe { interop.RequestVerificationForWindowAsync(owner, &msg) }?
-    } else {
+    let op: IAsyncOperation<UserConsentVerificationResult> = if owner.0.is_null() {
         UserConsentVerifier::RequestVerificationAsync(&msg)?
+    } else {
+        let interop = factory::<UserConsentVerifier, IUserConsentVerifierInterop>()?;
+        // SAFETY: Windows manages the modal UI for this enabled, top-level owner.
+        unsafe { interop.RequestVerificationForWindowAsync(owner, &msg) }?
     };
-
-    let result = wait_async_with_pump(&op)?;
-    Ok(result == UserConsentVerificationResult::Verified)
+    match wait_async_with_pump(&op)? {
+        UserConsentVerificationResult::Verified => Ok(true),
+        UserConsentVerificationResult::Canceled => Ok(false),
+        result => {
+            let reason = match result {
+                UserConsentVerificationResult::DeviceBusy => "Windows Hello is busy. Try again.",
+                UserConsentVerificationResult::RetriesExhausted => {
+                    "Windows Hello retry limit reached."
+                }
+                UserConsentVerificationResult::DisabledByPolicy => {
+                    "Windows Hello is disabled by policy."
+                }
+                _ => "Windows Hello is not available for this account.",
+            };
+            Err(Win32Error::InvalidInput(reason.into()))
+        }
+    }
 }
 
 /// Waits for a WinRT `IAsyncOperation<T>` while pumping Win32 UI messages on an STA thread.
 fn wait_async_with_pump<T: windows::core::RuntimeType + 'static>(
     op: &IAsyncOperation<T>,
 ) -> windows::core::Result<T> {
-    // SAFETY: Creates an unnamed manual-reset event closed before returning.
+    // Share ownership with the completion callback, including on early errors and cancellation.
+    // SAFETY: CreateEventW returns a fresh, owned handle on success.
     let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }?;
-    let event_raw = event.0 as usize;
-
+    let owned = Arc::new(unsafe { OwnedHandle::from_raw_handle(event.0) });
+    let signal = Arc::clone(&owned);
     let handler = AsyncOperationCompletedHandler::<T>::new(move |_op, _status| {
-        // SAFETY: Signals the Win32 event created above; handle remains live until after wait.
-        let _ = unsafe { SetEvent(HANDLE(event_raw as *mut _)) };
-        Ok(())
+        // SAFETY: The callback owns a reference to the event.
+        unsafe { SetEvent(HANDLE(signal.as_raw_handle())) }
     });
     op.SetCompleted(&handler)?;
-
-    let handles = [event];
     loop {
-        if op.Status()? != AsyncStatus::Started {
-            break;
-        }
-        // SAFETY: Waits for completion event or any Win32 UI message to keep the STA responsive.
+        // SAFETY: The event stays alive for this entire STA wait.
         let wait =
-            unsafe { MsgWaitForMultipleObjects(Some(&handles), false, INFINITE, QS_ALLINPUT) };
+            unsafe { MsgWaitForMultipleObjects(Some(&[event]), false, INFINITE, QS_ALLINPUT) };
         if wait == WAIT_OBJECT_0 {
             break;
         }
+        if wait == WAIT_FAILED {
+            return Err(windows::core::Error::from_win32());
+        }
         let mut msg = MSG::default();
-        // SAFETY: Drains pending Win32 messages so Windows Security UI can render and interact.
+        // SAFETY: Dispatch messages on the owning UI thread without eating application shutdown.
         while unsafe { PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_QUIT {
+                let _ = op.Cancel();
+                unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+                return Err(windows::core::Error::from(
+                    windows::Win32::Foundation::E_ABORT,
+                ));
+            }
             unsafe {
                 let _ = TranslateMessage(&msg);
                 let _ = DispatchMessageW(&msg);
             }
         }
     }
-
-    // SAFETY: Closes owned event handle after `op` has completed.
-    let _ = unsafe { CloseHandle(event) };
     op.GetResults()
 }
 

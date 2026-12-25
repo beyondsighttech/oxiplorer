@@ -9,8 +9,7 @@ use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::{
-    TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL,
-    TCS_FOCUSNEVER, TCS_TABS,
+    TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCS_TABS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, MoveWindow, SendMessageW, HMENU, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT,
@@ -40,12 +39,7 @@ impl TabBar {
                 PCWSTR(tab_cls.as_ptr()),
                 PCWSTR(tab_title.as_ptr()),
                 WINDOW_STYLE(
-                    WS_CHILD.0
-                        | WS_VISIBLE.0
-                        | WS_CLIPSIBLINGS.0
-                        | WS_TABSTOP.0
-                        | TCS_TABS
-                        | TCS_FOCUSNEVER,
+                    WS_CHILD.0 | WS_VISIBLE.0 | WS_CLIPSIBLINGS.0 | WS_TABSTOP.0 | TCS_TABS,
                 ),
                 0,
                 0,

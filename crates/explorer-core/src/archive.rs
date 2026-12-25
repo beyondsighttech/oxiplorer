@@ -6,10 +6,11 @@
 //! use Windows 11's built-in `System32\tar.exe` (`bsdtar`/`libarchive`) with `CREATE_NO_WINDOW`.
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use tempfile::NamedTempFile;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -221,11 +222,11 @@ pub fn compress_archive_with_password(
             if pw.is_some() {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "Password-protected archives use AES-256 ZIP (.zip) or OxiPlorer Vault (.oxivault)",
+                    "Choose ZIP (.zip) to use an archive password",
                 )
                 .into());
             }
-            compress_with_bsdtar(sources, dest_path, format, level, on_progress)
+            compress_with_bsdtar(sources, dest_path, format, level, cancel, on_progress)
         }
     }
 }
@@ -266,7 +267,7 @@ pub fn extract_archive_with_password(
             cancel,
             on_progress,
         ),
-        _ => extract_with_bsdtar(archive_path, dest_dir, on_progress),
+        _ => extract_with_bsdtar(archive_path, dest_dir, cancel, on_progress),
     }
 }
 
@@ -304,17 +305,11 @@ fn compress_to_zip_with_level(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "source has no filename"))?;
-        collect_zip_inputs(src, &base_name, &mut plan)?;
+        collect_zip_inputs(src, &base_name, &mut plan, cancel)?;
     }
 
-    if let Some(parent) = dest_zip.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-
-    let file = File::create(dest_zip)?;
-    let mut writer = ZipWriter::new(file);
+    let mut output = new_output(dest_zip)?;
+    let mut writer = ZipWriter::new(output.as_file_mut());
     let mut options = match level {
         CompressionLevel::Store => {
             SimpleFileOptions::default().compression_method(CompressionMethod::Stored)
@@ -337,8 +332,6 @@ fn compress_to_zip_with_level(
 
     for (disk_path, zip_name) in &plan {
         if cancel.load(Ordering::Relaxed) {
-            drop(writer);
-            let _ = fs::remove_file(dest_zip);
             return Err(io::Error::new(io::ErrorKind::Interrupted, "zip cancelled").into());
         }
         if disk_path.is_dir() {
@@ -351,18 +344,74 @@ fn compress_to_zip_with_level(
                 .add_directory(dir_entry, options)
                 .map_err(zip_err_to_core)?;
         } else {
-            writer
-                .start_file(zip_name, options)
-                .map_err(zip_err_to_core)?;
             let mut src_file = File::open(disk_path)?;
-            io::copy(&mut src_file, &mut writer)?;
+            let large = src_file.metadata()?.len() >= u64::from(u32::MAX);
+            writer
+                .start_file(zip_name, options.large_file(large))
+                .map_err(zip_err_to_core)?;
+            copy_cancellable(&mut src_file, &mut writer, cancel)?;
         }
         done += 1;
         on_progress(done, total);
     }
 
     writer.finish().map_err(zip_err_to_core)?;
+    check_cancelled(cancel)?;
+    output.persist_noclobber(dest_zip).map_err(|e| e.error)?;
     Ok(done)
+}
+
+fn check_cancelled(cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "archive operation cancelled",
+        ));
+    }
+    Ok(())
+}
+
+fn copy_cancellable(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        check_cancelled(cancel)?;
+        let n = match reader.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        writer.write_all(&buf[..n])?;
+    }
+}
+
+fn ensure_available(path: &Path) -> io::Result<()> {
+    if path.try_exists()? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "{} already exists. Choose another name or folder.",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+// Write on the same volume. A failed operation never truncates an existing file or
+// publishes a partly written archive. persist_noclobber also covers a concurrent create.
+fn new_output(path: &Path) -> io::Result<NamedTempFile> {
+    ensure_available(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    NamedTempFile::new_in(parent)
 }
 
 fn system_bsdtar_path() -> PathBuf {
@@ -389,14 +438,10 @@ fn compress_with_bsdtar(
     dest_path: &Path,
     format: ArchiveFormat,
     level: CompressionLevel,
+    cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(usize, usize),
 ) -> CoreResult<usize> {
-    if let Some(parent) = dest_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-
+    let output = new_output(dest_path)?.into_temp_path();
     let base_dir = sources[0]
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -434,15 +479,17 @@ fn compress_with_bsdtar(
         _ => {}
     }
 
-    cmd.arg("-f").arg(dest_path);
-    cmd.arg("-C").arg(base_dir);
+    cmd.arg("-f").arg(&output);
+    cmd.arg("-C").arg(base_dir).arg("--");
     for src in sources {
         if let Ok(rel) = src.strip_prefix(base_dir) {
             cmd.arg(rel);
-        } else if let Some(name) = src.file_name() {
-            cmd.arg(name);
         } else {
-            cmd.arg(src);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Select files from a single folder for this archive format",
+            )
+            .into());
         }
     }
 
@@ -457,15 +504,19 @@ fn compress_with_bsdtar(
         .into());
     }
     on_progress(sources.len(), sources.len());
+    check_cancelled(cancel)?;
+    output.persist_noclobber(dest_path).map_err(|e| e.error)?;
     Ok(sources.len())
 }
 
 fn extract_with_bsdtar(
     archive_path: &Path,
     dest_dir: &Path,
+    cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(usize, usize),
 ) -> CoreResult<usize> {
-    // Pre-scan archive member paths to prevent Zip-Slip / path traversal.
+    check_cancelled(cancel)?;
+    // Pre-scan archive member paths to prevent Zip-Slip, ADS, and link traversal.
     let list_out = bsdtar_command().arg("-tf").arg(archive_path).output()?;
     if !list_out.status.success() {
         let stderr = String::from_utf8_lossy(&list_out.stderr).trim().to_string();
@@ -479,29 +530,47 @@ fn extract_with_bsdtar(
     let listing = String::from_utf8_lossy(&list_out.stdout);
     let mut entry_count = 0usize;
     for raw_line in listing.lines() {
+        check_cancelled(cancel)?;
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             continue;
         }
         let p = Path::new(trimmed);
+        let mut output = dest_dir.to_path_buf();
         for comp in p.components() {
-            if matches!(
-                comp,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            ) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unsafe archive entry path rejected: {trimmed}"),
-                )
-                .into());
+            match comp {
+                Component::Normal(name) if !name.to_string_lossy().contains(':') => {
+                    output.push(name);
+                }
+                Component::CurDir => continue,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unsafe archive entry path rejected: {trimmed}"),
+                    )
+                    .into());
+                }
             }
+            if let Ok(meta) = fs::symlink_metadata(&output) {
+                if is_link(&meta) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Cannot extract through a link: {}", output.display()),
+                    )
+                    .into());
+                }
+            }
+        }
+        if !output.is_dir() {
+            ensure_available(&output)?;
         }
         entry_count += 1;
     }
 
+    check_cancelled(cancel)?;
     fs::create_dir_all(dest_dir)?;
     let out = bsdtar_command()
-        .arg("-xf")
+        .arg("-xkf")
         .arg(archive_path)
         .arg("-C")
         .arg(dest_dir)
@@ -544,6 +613,9 @@ fn extract_zip_with_password(
     let mut archive = ZipArchive::new(file).map_err(zip_err_to_core)?;
     let total = archive.len();
     let mut extracted = 0usize;
+    // Close each staging file promptly. Only publish after all entries have
+    // been read successfully, including the ZIP reader's integrity checks.
+    let mut staged = Vec::new();
 
     for i in 0..total {
         if cancel.load(Ordering::Relaxed) {
@@ -562,29 +634,75 @@ fn extract_zip_with_password(
             )
             .into());
         };
-        let out_path = dest_dir.join(rel);
+        let mut out_path = dest_dir.to_path_buf();
+        for part in rel.components() {
+            match part {
+                Component::Normal(name) if !name.to_string_lossy().contains(':') => {
+                    out_path.push(name)
+                }
+                Component::CurDir => continue,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Unsupported archive entry name",
+                    )
+                    .into())
+                }
+            }
+            if let Ok(metadata) = fs::symlink_metadata(&out_path) {
+                if is_link(&metadata) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Cannot extract through a link: {}", out_path.display()),
+                    )
+                    .into());
+                }
+            }
+        }
         if entry.is_dir() {
             fs::create_dir_all(&out_path)?;
         } else {
-            if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut out_file = File::create(&out_path)?;
-            io::copy(&mut entry, &mut out_file)?;
+            let mut tmp = new_output(&out_path)?;
+            copy_cancellable(&mut entry, tmp.as_file_mut(), cancel)?;
+            staged.push((tmp.into_temp_path(), out_path));
         }
         extracted += 1;
         on_progress(extracted, total);
     }
 
+    check_cancelled(cancel)?;
+    for (file, path) in staged {
+        file.persist_noclobber(path).map_err(|e| e.error)?;
+    }
     Ok(extracted)
+}
+
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 fn collect_zip_inputs(
     disk_path: &Path,
     rel_prefix: &str,
     out: &mut Vec<(PathBuf, String)>,
+    cancel: &AtomicBool,
 ) -> io::Result<()> {
+    check_cancelled(cancel)?;
     let meta = fs::symlink_metadata(disk_path)?;
+    if is_link(&meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("Cannot archive a link: {}", disk_path.display()),
+        ));
+    }
     if meta.is_dir() {
         let mut had_child = false;
         for entry in fs::read_dir(disk_path)? {
@@ -592,7 +710,7 @@ fn collect_zip_inputs(
             had_child = true;
             let name = entry.file_name().to_string_lossy().into_owned();
             let next_rel = format!("{rel_prefix}/{name}");
-            collect_zip_inputs(&entry.path(), &next_rel, out)?;
+            collect_zip_inputs(&entry.path(), &next_rel, out, cancel)?;
         }
         if !had_child {
             out.push((disk_path.to_path_buf(), rel_prefix.to_string()));

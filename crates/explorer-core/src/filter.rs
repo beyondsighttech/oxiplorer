@@ -113,6 +113,9 @@ pub struct FilterQuery {
     sizes: Vec<SizePredicate>,
     exts: Vec<ExtMatcher>,
     names: Vec<NamePredicate>,
+    excluded: Vec<NamePredicate>,
+    files_only: bool,
+    folders_only: bool,
 }
 
 impl FilterQuery {
@@ -123,6 +126,7 @@ impl FilterQuery {
     /// - `>N[B|KB|MB|GB|TB]`, `<N[...]`, `>=N[...]`, `<=N[...]` (binary 1024-based units,
     ///   integer or decimal values such as `>1.5MB`)
     /// - Wildcard globs containing `*` or `?` (case-insensitive full-name match)
+    /// - Quoted phrases, !excluded names or globs, kind:file and kind:folder
     /// - Plain case-insensitive substring tokens
     ///
     /// Malformed size or `ext:` tokens gracefully degrade to plain substring/glob tokens.
@@ -132,7 +136,36 @@ impl FilterQuery {
         let mut exts = Vec::new();
         let mut names = Vec::new();
 
-        for token in raw.split_whitespace() {
+        let mut excluded = Vec::new();
+        let mut files_only = false;
+        let mut folders_only = false;
+        let mut rest = raw.trim_start();
+        while !rest.is_empty() {
+            let negated = rest.starts_with('!') && rest[1..].starts_with('"');
+            let after_bang = if negated { &rest[1..] } else { rest };
+            if let Some(quoted) = after_bang.strip_prefix('"') {
+                let (phrase, tail) = quoted.split_once('"').unwrap_or((quoted, ""));
+                if !phrase.is_empty() {
+                    let predicates = if negated { &mut excluded } else { &mut names };
+                    predicates.push(NamePredicate::new(phrase));
+                }
+                rest = tail.trim_start();
+                continue;
+            }
+            let (token, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            rest = tail.trim_start();
+            if token.eq_ignore_ascii_case("kind:file") {
+                files_only = true;
+                continue;
+            }
+            if token.eq_ignore_ascii_case("kind:folder") {
+                folders_only = true;
+                continue;
+            }
+            if let Some(pattern) = token.strip_prefix('!').filter(|p| !p.is_empty()) {
+                excluded.push(NamePredicate::new(pattern));
+                continue;
+            }
             if token.len() > 4 && token.as_bytes()[..4].eq_ignore_ascii_case(b"ext:") {
                 let raw_ext = token[4..].trim_start_matches('.');
                 if !raw_ext.is_empty() {
@@ -149,14 +182,26 @@ impl FilterQuery {
             names.push(NamePredicate::new(token));
         }
 
-        Self { sizes, exts, names }
+        Self {
+            sizes,
+            exts,
+            names,
+            excluded,
+            files_only,
+            folders_only,
+        }
     }
 
     /// Returns `true` if the query contains no predicates and matches every entry.
     #[must_use]
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.sizes.is_empty() && self.exts.is_empty() && self.names.is_empty()
+        self.sizes.is_empty()
+            && self.exts.is_empty()
+            && self.names.is_empty()
+            && self.excluded.is_empty()
+            && !self.files_only
+            && !self.folders_only
     }
 
     /// Returns `true` if `entry` satisfies all predicates in this query.
@@ -165,6 +210,9 @@ impl FilterQuery {
     #[must_use]
     #[inline]
     pub fn matches(&self, entry: EntryRef<'_>) -> bool {
+        if (self.files_only && entry.is_dir()) || (self.folders_only && !entry.is_dir()) {
+            return false;
+        }
         if !self.sizes.is_empty() {
             if entry.is_dir() {
                 return false;
@@ -189,7 +237,7 @@ impl FilterQuery {
             }
         }
 
-        true
+        !self.excluded.iter().any(|p| p.matches(entry.name))
     }
 
     /// Returns heap bytes owned by this parsed query (excluding `size_of::<Self>()`).
@@ -198,10 +246,12 @@ impl FilterQuery {
         self.sizes.capacity() * std::mem::size_of::<SizePredicate>()
             + self.exts.capacity() * std::mem::size_of::<ExtMatcher>()
             + self.exts.iter().map(ExtMatcher::heap_bytes).sum::<usize>()
-            + self.names.capacity() * std::mem::size_of::<NamePredicate>()
+            + (self.names.capacity() + self.excluded.capacity())
+                * std::mem::size_of::<NamePredicate>()
             + self
                 .names
                 .iter()
+                .chain(&self.excluded)
                 .map(NamePredicate::heap_bytes)
                 .sum::<usize>()
     }
@@ -522,5 +572,24 @@ mod tests {
         let malformed = FilterQuery::parse("> >abc ext:");
         assert!(!malformed.is_empty());
         assert!(!malformed.matches(store.get(idx).unwrap()));
+    }
+
+    #[test]
+    fn file_kind_phrases_and_exclusions_can_be_combined() {
+        let mut store = EntryStore::new();
+        let keep = store.push("नई report July.pdf", 3 * MB, 0, 0, FILE_ATTRIBUTE_ARCHIVE);
+        let wrong_order = store.push("report नई July.pdf", 3 * MB, 0, 0, FILE_ATTRIBUTE_ARCHIVE);
+        let draft = store.push("नई report draft.pdf", 3 * MB, 0, 0, FILE_ATTRIBUTE_ARCHIVE);
+        let dir = store.push("नई report", 0, 0, 0, FILE_ATTRIBUTE_DIRECTORY);
+        let filter = FilterQuery::parse(r#"kind:file "नई report" !draft ext:pdf >2MB"#);
+        assert!(filter.matches(store.get(keep).unwrap()));
+        assert!(!filter.matches(store.get(wrong_order).unwrap()));
+        assert!(!filter.matches(store.get(draft).unwrap()));
+        let dirs = FilterQuery::parse("KIND:Folder");
+        assert!(dirs.matches(store.get(dir).unwrap()));
+        assert!(!dirs.matches(store.get(keep).unwrap()));
+        assert!(!FilterQuery::parse("kind:file").matches(store.get(dir).unwrap()));
+        assert!(!FilterQuery::parse("!*.pdf").matches(store.get(keep).unwrap()));
+        assert!(FilterQuery::parse("\"नई report").matches(store.get(keep).unwrap()));
     }
 }

@@ -123,11 +123,13 @@ impl NavTreeView {
     /// Applies Win 11 light/dark colors while strictly preserving Windows High Contrast.
     pub fn apply_theme(&self, theme: &ThemeState) {
         apply_control_theme(self.hwnd, theme);
-        if !theme.use_custom_chrome() {
-            return;
-        }
-        // SAFETY: `self.hwnd` is a valid TreeView handle.
+        // SAFETY: `self.hwnd` is a valid TreeView handle; `-1` restores system High Contrast colors.
         unsafe {
+            if !theme.use_custom_chrome() {
+                let _ = SendMessageW(self.hwnd, TVM_SETBKCOLOR, WPARAM(0), LPARAM(-1));
+                let _ = SendMessageW(self.hwnd, TVM_SETTEXTCOLOR, WPARAM(0), LPARAM(-1));
+                return;
+            }
             let _ = SendMessageW(
                 self.hwnd,
                 TVM_SETBKCOLOR,
@@ -175,7 +177,7 @@ impl NavTreeView {
                 qa_root,
                 &label,
                 folder_icon,
-                false,
+                has_any_subdir(path),
                 TreeNodeKind::Pinned(path.clone()),
             );
         }
@@ -190,7 +192,7 @@ impl NavTreeView {
                 "Videos",
             ] {
                 let p = home.join(name);
-                if p.exists() {
+                if !pinned.contains(&p) && p.exists() {
                     self.insert_item(
                         qa_root,
                         name,

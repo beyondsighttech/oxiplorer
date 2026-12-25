@@ -29,7 +29,15 @@ const ID_PWR_RESTART: usize = 23;
 const ID_PWR_SHUTDOWN: usize = 24;
 
 /// Displays the accessible classic `Win+X` Quick Link popup menu with accelerator mnemonics.
-pub fn show_quick_link_menu(owner: HWND, on_explorer: &dyn Fn(), on_run: &dyn Fn()) {
+///
+/// When `anchor` is `Some(pt)`, opens at that screen coordinate (used for keyboard `Win+X`
+/// invocation so screen-reader and keyboard users do not depend on mouse position).
+pub fn show_quick_link_menu(
+    owner: HWND,
+    anchor: Option<POINT>,
+    on_explorer: &dyn Fn(),
+    on_run: &dyn Fn(),
+) {
     // SAFETY: Creates temporary popup menu and submenu destroyed before returning.
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
         return;
@@ -88,10 +96,12 @@ pub fn show_quick_link_menu(owner: HWND, on_explorer: &dyn Fn(), on_run: &dyn Fn
         );
     }
 
-    let mut pt = POINT::default();
-    // SAFETY: Queries cursor position and displays accessible popup menu synchronously.
+    let mut pt = anchor.unwrap_or_default();
+    // SAFETY: Queries cursor position when mouse-invoked and displays accessible popup menu synchronously.
     let cmd = unsafe {
-        let _ = GetCursorPos(&mut pt);
+        if anchor.is_none() {
+            let _ = GetCursorPos(&mut pt);
+        }
         let sel = TrackPopupMenuEx(
             menu,
             (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,

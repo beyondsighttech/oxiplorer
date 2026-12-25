@@ -1,5 +1,4 @@
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use explorer_win32::clipboard::{clipboard_copy_files, clipboard_read_files, DropEffect};
@@ -11,18 +10,21 @@ use explorer_win32::window::{
     create_hidden_message_window, destroy_window, init_common_controls, ComStaGuard,
 };
 
-static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
-
 #[test]
+#[ignore = "uses the real Windows clipboard, run only on a disposable CI desktop"]
 fn test_clipboard_hdrop_roundtrip() {
-    let _guard = CLIPBOARD_LOCK.lock().expect("clipboard lock");
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
     let _com = ComStaGuard::init().expect("COM STA");
     let owner = create_hidden_message_window("rexplorer_clip_test").expect("hidden hwnd");
 
+    let tmp = tempfile::tempdir().unwrap();
     let paths = vec![
-        PathBuf::from(r"C:\Windows\notepad.exe"),
-        PathBuf::from(r"C:\Windows\explorer.exe"),
+        tmp.path().join("report notes.txt"),
+        tmp.path().join("नया.txt"),
     ];
+    for path in &paths {
+        std::fs::write(path, b"clipboard roundtrip").unwrap();
+    }
 
     clipboard_copy_files(owner, &paths, DropEffect::Copy).expect("copy files");
     let (read_paths, effect) = clipboard_read_files(owner)

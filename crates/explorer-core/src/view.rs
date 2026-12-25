@@ -20,7 +20,10 @@ use crate::sort::{compare_entries, natural_cmp, SortColumn, SortDirection, SortS
 #[derive(Debug, Clone)]
 pub struct DirectoryView {
     store: Arc<EntryStore>,
-    visible_indices: Vec<u32>,
+    // An unfiltered row order is shared with background projections of the same
+    // directory. Typing and clearing a filter never sort that directory again.
+    sorted_indices: Option<Arc<Vec<u32>>>,
+    visible_indices: Arc<Vec<u32>>,
     folder_count: usize,
     show_hidden: bool,
     sort_spec: SortSpec,
@@ -36,7 +39,8 @@ impl DirectoryView {
     pub fn new(store: Arc<EntryStore>) -> Self {
         let mut view = Self {
             store,
-            visible_indices: Vec::new(),
+            sorted_indices: None,
+            visible_indices: Arc::default(),
             folder_count: 0,
             show_hidden: false,
             sort_spec: SortSpec::default(),
@@ -53,6 +57,7 @@ impl DirectoryView {
         let prev_caret = self.selection.caret();
         let prev_focused_name = self.focused_name().map(str::to_owned);
         self.store = store;
+        self.sorted_indices = None;
         self.rebuild_with_focus(prev_caret, prev_focused_name.as_deref());
     }
 
@@ -60,24 +65,59 @@ impl DirectoryView {
     pub fn set_show_hidden(&mut self, show: bool) {
         if self.show_hidden != show {
             self.show_hidden = show;
+            self.sorted_indices = None;
             self.rebuild();
         }
     }
 
-    /// Updates the active [`SortSpec`] and rebuilds the view if it changed.
+    /// Updates the active sort, rebuilding only if it changed.
     pub fn set_sort(&mut self, spec: SortSpec) {
         if self.sort_spec != spec {
             self.sort_spec = spec;
+            self.sorted_indices = None;
             self.rebuild();
         }
     }
 
-    /// Updates the active [`FilterQuery`] and rebuilds the view if it changed.
+    /// Updates filtering and preserves the source order.
     pub fn set_filter(&mut self, query: FilterQuery) {
         if self.filter != query {
             self.filter = query;
             self.rebuild();
         }
+    }
+
+    /// Apply simultaneous preference and query changes in a single projection.
+    pub fn configure(&mut self, show_hidden: bool, spec: SortSpec, query: FilterQuery) {
+        let reorder = self.show_hidden != show_hidden || self.sort_spec != spec;
+        if !reorder && self.filter == query {
+            return;
+        }
+        if reorder {
+            self.sorted_indices = None;
+        }
+        self.show_hidden = show_hidden;
+        self.sort_spec = spec;
+        self.filter = query;
+        self.rebuild();
+    }
+
+    /// Replaces the backing store and updates visibility, sort, and filter in a single rebuild.
+    pub fn replace_store_and_configure(
+        &mut self,
+        store: Arc<EntryStore>,
+        show_hidden: bool,
+        spec: SortSpec,
+        query: FilterQuery,
+    ) {
+        let prev_caret = self.selection.caret();
+        let prev_focused_name = self.focused_name().map(str::to_owned);
+        self.store = store;
+        self.show_hidden = show_hidden;
+        self.sort_spec = spec;
+        self.filter = query;
+        self.sorted_indices = None;
+        self.rebuild_with_focus(prev_caret, prev_focused_name.as_deref());
     }
 
     /// Recomputes visible rows in parallel, sorts them, resizes [`SelectionSet`], and restores
@@ -96,37 +136,40 @@ impl DirectoryView {
         let sort_spec = self.sort_spec;
 
         if total == 0 {
-            self.visible_indices = Vec::new();
+            self.visible_indices = Arc::default();
             self.folder_count = 0;
             self.selection.clear();
             self.selection.resize(0);
             return;
         }
 
-        let total_u32 = u32::try_from(total).unwrap_or(u32::MAX);
-        let mut visible: Vec<u32> = if show_hidden && filter.is_empty() {
-            (0..total_u32).into_par_iter().collect()
-        } else if filter.is_empty() {
-            (0..total_u32)
-                .into_par_iter()
-                .filter(|&idx| !store.meta(idx).is_hidden())
-                .collect()
-        } else if show_hidden {
-            (0..total_u32)
-                .into_par_iter()
-                .filter(|&idx| store.get(idx).is_some_and(|entry| filter.matches(entry)))
-                .collect()
+        const PARALLEL_THRESHOLD: usize = 4096;
+        let sorted = self.sorted_indices.get_or_insert_with(|| {
+            let total_u32 = u32::try_from(total).unwrap_or(u32::MAX);
+            let keep = |&idx: &u32| show_hidden || !store.meta(idx).is_hidden();
+            let compare = |&a: &u32, &b: &u32| compare_entries(store, a, b, sort_spec);
+            let ordered = if total < PARALLEL_THRESHOLD {
+                let mut rows: Vec<_> = (0..total_u32).filter(keep).collect();
+                rows.sort_unstable_by(compare);
+                rows
+            } else {
+                let mut rows: Vec<_> = (0..total_u32).into_par_iter().filter(keep).collect();
+                rows.par_sort_unstable_by(compare);
+                rows
+            };
+            Arc::new(ordered)
+        });
+        let visible = if filter.is_empty() {
+            Arc::clone(sorted)
         } else {
-            (0..total_u32)
-                .into_par_iter()
-                .filter(|&idx| {
-                    !store.meta(idx).is_hidden()
-                        && store.get(idx).is_some_and(|entry| filter.matches(entry))
-                })
-                .collect()
+            let matches = |&idx: &u32| store.get(idx).is_some_and(|entry| filter.matches(entry));
+            let rows = if sorted.len() < PARALLEL_THRESHOLD {
+                sorted.iter().copied().filter(matches).collect()
+            } else {
+                sorted.par_iter().copied().filter(matches).collect()
+            };
+            Arc::new(rows)
         };
-
-        visible.par_sort_unstable_by(|&a, &b| compare_entries(store, a, b, sort_spec));
 
         let folder_count = if sort_spec.folders_first {
             visible.partition_point(|&idx| store.meta(idx).is_dir())
@@ -275,6 +318,11 @@ impl DirectoryView {
     pub fn memory_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.visible_indices.capacity() * std::mem::size_of::<u32>()
+            + self
+                .sorted_indices
+                .as_ref()
+                .filter(|all| !Arc::ptr_eq(all, &self.visible_indices))
+                .map_or(0, |all| all.capacity() * std::mem::size_of::<u32>())
             + (self.selection.memory_bytes() - std::mem::size_of::<SelectionSet>())
             + self.filter.heap_bytes()
     }
@@ -940,5 +988,57 @@ mod tests {
         assert_eq!(view.visible_len(), 1);
         assert_eq!(view.visible_entry(0).unwrap().name, "visible.rs");
         assert!(view.memory_bytes() >= std::mem::size_of::<DirectoryView>());
+    }
+
+    #[test]
+    fn filtering_reuses_the_sorted_order_and_replacing_the_store_invalidates_it() {
+        let mut store = EntryStore::new();
+        for name in ["12.txt", "2.txt", "1.pdf"] {
+            store.push(name, 1, 0, 0, FILE_ATTRIBUTE_ARCHIVE);
+        }
+        let mut view = DirectoryView::new(Arc::new(store));
+        let ordered = Arc::clone(&view.visible_indices);
+        let mut other = view.clone();
+        view.set_filter(FilterQuery::parse("ext:txt"));
+        assert_eq!(view.visible_entry(0).unwrap().name, "2.txt");
+        assert_eq!(other.visible_len(), 3);
+        view.set_filter(FilterQuery::default());
+        assert!(Arc::ptr_eq(&view.visible_indices, &ordered));
+        other.configure(
+            false,
+            SortSpec {
+                direction: SortDirection::Descending,
+                ..Default::default()
+            },
+            FilterQuery::parse("ext:txt"),
+        );
+        assert_eq!(other.visible_entry(0).unwrap().name, "12.txt");
+        assert_eq!(view.visible_entry(0).unwrap().name, "1.pdf");
+        view.set_store(Arc::new(EntryStore::new()));
+        assert_eq!(view.visible_len(), 0);
+    }
+
+    #[test]
+    fn replace_store_and_configure_applies_all_options_in_one_pass() {
+        let mut store = EntryStore::new();
+        store.push("hidden.txt", 10, 0, 0, FILE_ATTRIBUTE_HIDDEN);
+        store.push("alpha.txt", 10, 0, 0, FILE_ATTRIBUTE_ARCHIVE);
+        store.push("zeta.txt", 10, 0, 0, FILE_ATTRIBUTE_ARCHIVE);
+        store.push("skip.log", 10, 0, 0, FILE_ATTRIBUTE_ARCHIVE);
+
+        let mut view = DirectoryView::new(Arc::new(EntryStore::new()));
+        view.replace_store_and_configure(
+            Arc::new(store),
+            true,
+            SortSpec {
+                direction: SortDirection::Descending,
+                ..Default::default()
+            },
+            FilterQuery::parse("ext:txt"),
+        );
+        let names: Vec<_> = (0..view.visible_len())
+            .filter_map(|i| view.visible_entry(i).map(|e| e.name.to_owned()))
+            .collect();
+        assert_eq!(names, vec!["zeta.txt", "hidden.txt", "alpha.txt"]);
     }
 }

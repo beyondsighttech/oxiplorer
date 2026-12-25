@@ -12,6 +12,7 @@ name = "oxiplorer"
 path = "src/main.rs"
 
 [dependencies]
+zeroize.workspace = true
 anyhow.workspace = true
 crossbeam-channel.workspace = true
 explorer-core.workspace = true

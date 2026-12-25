@@ -3,10 +3,10 @@
 ;   cargo build --release
 ;   "C:\Program Files\Inno Setup 7\ISCC.exe" installer\oxiplorer.iss
 ; Override version from CI:
-;   ISCC.exe /DAppVersion=0.1.0 installer\oxiplorer.iss
+;   ISCC.exe /DAppVersion=0.2.0 installer\oxiplorer.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.2.0"
 #endif
 
 #define AppName "OxiPlorer"
@@ -50,6 +50,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "defaultexplorer"; Description: "Register OxiPlorer as per-user default folder handler (HKCU, reversible)"; GroupDescription: "Windows Integration:"; Flags: unchecked
+Name: "shellreplace"; Description: "Replace Windows Taskbar && Classic Start Menu with OxiPlorer (HKCU, reversible; sign out/in to activate)"; GroupDescription: "Windows Integration:"; Flags: unchecked
 Name: "addtopath"; Description: "Add OxiPlorer to current user PATH"; GroupDescription: "Windows Integration:"; Flags: unchecked
 
 [Files]
@@ -60,6 +61,7 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"
 Name: "{autoprograms}\{#AppName} (Shell Preview)"; Filename: "{app}\{#AppExeName}"; Parameters: "--shell --preview"
+Name: "{autoprograms}\{#AppName} (Restore Windows Shell)"; Filename: "{app}\{#AppExeName}"; Parameters: "--restore-windows-shell"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Registry]
@@ -68,6 +70,7 @@ Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; Value
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Parameters: "--set-default-explorer"; Flags: runhidden nowait; Tasks: defaultexplorer
+Filename: "{app}\{#AppExeName}"; Parameters: "--shell-install"; Flags: runhidden waituntilterminated; Tasks: shellreplace
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]

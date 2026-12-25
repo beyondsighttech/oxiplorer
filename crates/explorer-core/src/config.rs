@@ -126,6 +126,8 @@ pub struct AppConfig {
     pub show_hidden: bool,
     /// Whether filename extensions are always displayed.
     pub show_extensions: bool,
+    /// Check GitHub in the background at most once a day on launch, only when opted in.
+    pub check_updates_on_start: bool,
     /// Active file list view mode.
     pub view_mode: ViewMode,
     /// Default directory sort specification.
@@ -151,6 +153,7 @@ impl Default for AppConfig {
             run_mru: Vec::new(),
             show_hidden: false,
             show_extensions: true,
+            check_updates_on_start: false,
             view_mode: ViewMode::Details,
             sort: SortSpec::default(),
             start_menu_style: StartMenuStyle::Win11,
@@ -165,31 +168,31 @@ impl AppConfig {
     /// Loads configuration from `path`, returning defaults when missing or invalid.
     #[must_use]
     pub fn load(path: &Path) -> Self {
-        match fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-            Err(_) => Self::default(),
-        }
+        Self::try_load(path).unwrap_or_default()
+    }
+
+    /// Unlike startup, a live refresh must keep the existing settings if reading fails.
+    pub fn try_load(path: &Path) -> CoreResult<Self> {
+        let bytes = fs::read(path)?;
+        Ok(serde_json::from_slice(&bytes)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?)
     }
 
     /// Saves configuration atomically as pretty-printed JSON.
     pub fn save(&self, path: &Path) -> CoreResult<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json)?;
-        if let Err(err) = fs::rename(&tmp, path) {
-            // Fallback on Windows if target exists and atomic rename returned an error.
-            let _ = fs::remove_file(path);
-            if fs::rename(&tmp, path).is_err() {
-                let _ = fs::remove_file(&tmp);
-                return Err(err.into());
-            }
-        }
+        use std::io::Write;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(&mut file, self)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        file.flush()?;
+        file.as_file().sync_all()?;
+        // Replace the previous file in one step. A failed save must leave it intact.
+        file.persist(path).map_err(|err| err.error)?;
         Ok(())
     }
 

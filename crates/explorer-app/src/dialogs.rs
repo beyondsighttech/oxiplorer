@@ -10,7 +10,7 @@ use explorer_core::{
     detect_archive_format, ArchiveFormat, CompressionLevel, RemoteProtocol, RemoteUrl,
 };
 use explorer_win32::theme::{apply_control_theme, apply_window_theme, detect_theme};
-use explorer_win32::uia::set_accessible_name;
+use explorer_win32::uia::{set_accessible_name, UiaAnnouncer};
 use explorer_win32::window::{
     create_ui_font, current_hinstance, delete_font, from_wide, register_window_class, scale_dpi,
     to_wide, window_dpi,
@@ -27,15 +27,19 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetNextDlgTabItem, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IsChild, IsWindow,
-    MessageBoxW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
-    TranslateMessage, BM_CLICK, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON,
-    CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, ES_AUTOHSCROLL,
-    ES_PASSWORD, GWLP_USERDATA, HMENU, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MSG,
-    SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_KEYDOWN, WM_NCDESTROY,
-    WM_SETFOCUS, WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT, WS_POPUP,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GetNextDlgTabItem, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    IsChild, IsWindow, MessageBoxW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowTextW, ShowWindow, TranslateMessage, BM_CLICK, BM_GETCHECK, BM_SETCHECK,
+    BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL,
+    CB_SETCURSEL, ES_AUTOHSCROLL, ES_PASSWORD, GWLP_USERDATA, HMENU, IDYES, MB_DEFBUTTON2,
+    MB_ICONWARNING, MB_YESNO, MSG, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+    WM_COMMAND, WM_KEYDOWN, WM_NCDESTROY, WM_SETFOCUS, WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_CONTROLPARENT, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
+use zeroize::Zeroizing;
+
+mod command_search;
+pub use command_search::show_command_search;
 
 /// Result chosen in the accessible Compress Archive dialog.
 #[derive(Debug, Clone)]
@@ -59,13 +63,6 @@ pub struct ExtractDialogResult {
     pub password: Option<String>,
     /// Whether to open the destination folder in OxiPlorer after extraction finishes.
     pub open_after: bool,
-}
-
-/// Result chosen in the accessible Protect / Lock Vault dialog (Windows Hello only).
-#[derive(Debug, Clone)]
-pub struct VaultLockDialogResult {
-    /// Whether to delete the unencrypted original after locking.
-    pub remove_original: bool,
 }
 
 /// Shows a native accessible Yes/No warning confirmation dialog (defaults to No for safety).
@@ -358,8 +355,7 @@ fn compress_commit(state: &Rc<RefCell<CompressDlgState>>) {
     let maybe = state.try_borrow().ok().map(|s| {
         let name = read_edit_text(s.name_edit);
         let dest = read_edit_text(s.dest_edit);
-        let pw = read_edit_text(s.pass_edit);
-        let password = (!pw.is_empty()).then_some(pw);
+
         // SAFETY: Queries selected ComboBox indices.
         let fmt_idx = unsafe { SendMessageW(s.format_combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)) }
             .0
@@ -375,6 +371,9 @@ fn compress_commit(state: &Rc<RefCell<CompressDlgState>>) {
             .get(lvl_idx)
             .copied()
             .unwrap_or(CompressionLevel::Normal);
+        let password = (format == ArchiveFormat::Zip)
+            .then(|| read_edit_text(s.pass_edit))
+            .filter(|pw| !pw.is_empty());
         (s.hwnd, name, dest, format, level, password)
     });
     let Some((hwnd, raw_name, raw_dest, format, level, password)) = maybe else {
@@ -462,6 +461,8 @@ unsafe extern "system" fn compress_dlg_proc(
                         .0
                         .max(0) as usize;
                         if let Some(&fmt) = ArchiveFormat::creatable_formats().get(idx) {
+                            // SAFETY: Only ZIP can use a password. A disabled field is skipped by Tab.
+                            let _ = unsafe { EnableWindow(s.pass_edit, fmt == ArchiveFormat::Zip) };
                             let cur = read_edit_text(s.name_edit);
                             let stem = strip_known_archive_ext(cur.trim());
                             let updated = format!("{stem}.{}", fmt.extension());
@@ -817,7 +818,35 @@ unsafe extern "system" fn extract_dlg_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn run_modal_loop<F, C>(owner: HWND, dlg: HWND, is_done: F, on_enter: C)
+fn class_is(hwnd: HWND, name: &str) -> bool {
+    let mut buf = [0u16; 64];
+    // SAFETY: Query the control class into a fixed local buffer.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut buf) };
+    from_wide(&buf).eq_ignore_ascii_case(name)
+}
+
+fn is_expanded_combo(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::CB_GETDROPPEDSTATE;
+    // SAFETY: Query only a ComboBox. Private control message numbers can overlap.
+    class_is(hwnd, "ComboBox")
+        && unsafe { SendMessageW(hwnd, CB_GETDROPPEDSTATE, WPARAM(0), LPARAM(0)) }.0 != 0
+}
+
+fn is_push_button(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, GWL_STYLE,
+    };
+    const BS_TYPEMASK: i32 = 0x0000_000F;
+    if !class_is(hwnd, "Button") {
+        return false;
+    }
+    // SAFETY: Queries the style bits of a native Button control. Checkboxes also use the
+    // "Button" class, so pressing Enter on a checkbox must commit the dialog instead of toggling.
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } & BS_TYPEMASK;
+    style == BS_PUSHBUTTON || style == BS_DEFPUSHBUTTON
+}
+
+pub(crate) fn run_modal_loop<F, C>(owner: HWND, dlg: HWND, is_done: F, on_enter: C)
 where
     F: Fn() -> bool,
     C: Fn(),
@@ -831,12 +860,29 @@ where
         // SAFETY: Standard Win32 modal dialog message pump.
         let got = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) };
         if got.0 <= 0 {
+            // SAFETY: Propagate WM_QUIT to the outer message loop after tearing down the dialog.
+            unsafe {
+                let _ = DestroyWindow(dlg);
+                if got.0 == 0 {
+                    windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(msg.wParam.0 as i32);
+                }
+            }
             break;
         }
         if msg.message == WM_KEYDOWN
             && (msg.hwnd == dlg || unsafe { IsChild(dlg, msg.hwnd) }.as_bool())
         {
             let vk = msg.wParam.0 as u16;
+            if (vk == VK_ESCAPE.0 || vk == VK_RETURN.0) && is_expanded_combo(msg.hwnd) {
+                // Let the native drop-down accept or cancel its selection first.
+                unsafe {
+                    let _ = DispatchMessageW(&msg);
+                }
+                continue;
+            }
+            if command_search::move_to_results(dlg, &msg) {
+                continue;
+            }
             if vk == VK_ESCAPE.0 {
                 // SAFETY: Closes modal dialog on Escape.
                 let _ = unsafe { DestroyWindow(dlg) };
@@ -854,12 +900,10 @@ where
                 }
             }
             if vk == VK_RETURN.0 {
-                // SAFETY: Activates focused button or commits default action on Enter.
+                // SAFETY: Activates focused push button or commits default action on Enter.
+                // Checkboxes also have class "Button" and should commit the dialog on Enter.
                 let focused = unsafe { GetFocus() };
-                let id = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetDlgCtrlID(focused) as usize
-                };
-                if id == ID_DLG_BROWSE || id == ID_DLG_CANCEL {
+                if is_push_button(focused) {
                     let _ = unsafe { SendMessageW(focused, BM_CLICK, WPARAM(0), LPARAM(0)) };
                 } else {
                     on_enter();
@@ -907,8 +951,10 @@ fn strip_known_archive_ext(name: &str) -> String {
 }
 
 fn read_edit_text(hwnd: HWND) -> String {
-    let mut buf = [0u16; 1024];
-    // SAFETY: Reads UTF-16 text from owned Edit control.
+    // SAFETY: Query and read this dialog's control on the UI thread. Do not truncate
+    // passwords, paths, or Unicode surrogate pairs at a fixed buffer boundary.
+    let size = unsafe { GetWindowTextLengthW(hwnd) }.max(0) as usize;
+    let mut buf = Zeroizing::new(vec![0u16; size + 1]);
     let len = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
     from_wide(&buf[..len.min(buf.len())])
 }
@@ -1110,248 +1156,15 @@ fn create_btn(
     }
 }
 
-const VAULT_LOCK_DLG_CLASS: &str = "OxiPlorerVaultLockDialog";
 const PASS_PROMPT_DLG_CLASS: &str = "OxiPlorerPasswordPromptDialog";
 const REMOTE_CONN_DLG_CLASS: &str = "OxiPlorerRemoteConnectDialog";
 
-const ID_VAULT_REMOVE_ORIG: usize = 7203;
 const ID_REM_PROTO: usize = 7210;
 const ID_REM_HOST: usize = 7211;
 const ID_REM_PORT: usize = 7212;
 const ID_REM_PATH: usize = 7213;
 const ID_REM_USER: usize = 7214;
 const ID_REM_PASS: usize = 7215;
-
-struct VaultLockState {
-    hwnd: HWND,
-    font: HFONT,
-    remove_check: HWND,
-    result: Option<VaultLockDialogResult>,
-    done: bool,
-}
-
-/// Shows an accessible modal dialog to encrypt a file or folder with Windows Hello
-/// (Windows PIN, biometrics, or Windows password + DPAPI AES-256-GCM).
-#[must_use]
-pub fn show_vault_lock_dialog(owner: HWND, item_name: &str) -> Option<VaultLockDialogResult> {
-    let _ = register_window_class(VAULT_LOCK_DLG_CLASS, Some(vault_lock_dlg_proc));
-    let theme = detect_theme();
-    let dpi = window_dpi(owner);
-    let w = scale_dpi(460, dpi);
-    let h = scale_dpi(200, dpi);
-    let (x, y) = center_over_owner(owner, w, h);
-
-    let cls = to_wide(VAULT_LOCK_DLG_CLASS);
-    let title = to_wide("Protect with Windows Hello - OxiPlorer");
-    // SAFETY: Creates modal popup dialog owned by `owner`.
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(WS_EX_CONTROLPARENT.0),
-            PCWSTR(cls.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            WINDOW_STYLE(WS_POPUP.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_VISIBLE.0),
-            x,
-            y,
-            w,
-            h,
-            owner,
-            HMENU::default(),
-            current_hinstance(),
-            None,
-        )
-    }
-    .ok()?;
-    apply_window_theme(hwnd, &theme, false);
-    let font = create_ui_font(dpi, 9, false);
-
-    let pad = scale_dpi(14, dpi);
-    let row_h = scale_dpi(24, dpi);
-    let full_w = w - pad * 2 - scale_dpi(14, dpi);
-    let mut cy = pad;
-
-    create_label(
-        hwnd,
-        &format!("Protect: {item_name}"),
-        (pad, cy, full_w, row_h),
-        font,
-    );
-    cy += row_h + scale_dpi(4, dpi);
-
-    create_label(
-        hwnd,
-        "Encrypts with AES-256-GCM. Unlocking requires your Windows Hello PIN or Windows password.",
-        (pad, cy, full_w, scale_dpi(34, dpi)),
-        font,
-    );
-    cy += scale_dpi(40, dpi);
-
-    let btn_cls = to_wide("BUTTON");
-    let chk_lbl = to_wide("&Remove unencrypted original after locking");
-    // SAFETY: Creates accessible checkbox child control.
-    let remove_check = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            PCWSTR(btn_cls.as_ptr()),
-            PCWSTR(chk_lbl.as_ptr()),
-            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | (BS_AUTOCHECKBOX as u32)),
-            pad,
-            cy,
-            full_w,
-            scale_dpi(22, dpi),
-            hwnd,
-            HMENU(ID_VAULT_REMOVE_ORIG as *mut _),
-            current_hinstance(),
-            None,
-        )
-    }
-    .ok()?;
-    apply_control_theme(remove_check, &theme);
-    let _ = set_accessible_name(remove_check, "Remove unencrypted original after locking");
-    // SAFETY: Applies font and leaves unchecked by default to protect original files from accidental deletion.
-    unsafe {
-        let _ = SendMessageW(remove_check, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-        let _ = SendMessageW(remove_check, BM_SETCHECK, WPARAM(0), LPARAM(0));
-    }
-    cy += scale_dpi(34, dpi);
-
-    let btn_w = scale_dpi(100, dpi);
-    let btn_h = scale_dpi(30, dpi);
-    create_btn(
-        hwnd,
-        ID_DLG_OK,
-        "&Protect",
-        "Protect with Windows Hello",
-        (pad + full_w - btn_w * 2 - 8, cy, btn_w, btn_h),
-        true,
-        &theme,
-        font,
-    );
-    create_btn(
-        hwnd,
-        ID_DLG_CANCEL,
-        "Cancel",
-        "Cancel",
-        (pad + full_w - btn_w, cy, btn_w, btn_h),
-        false,
-        &theme,
-        font,
-    );
-
-    let state = Rc::new(RefCell::new(VaultLockState {
-        hwnd,
-        font,
-        remove_check,
-        result: None,
-        done: false,
-    }));
-    let ptr = Rc::into_raw(Rc::clone(&state));
-    // SAFETY: Stores `Rc<RefCell<VaultLockState>>` in `GWLP_USERDATA`; reclaimed in `WM_NCDESTROY`.
-    unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = SetFocus(remove_check);
-    }
-
-    run_modal_loop(
-        owner,
-        hwnd,
-        || state.borrow().done,
-        || vault_lock_commit(&state),
-    );
-    let out = state.borrow_mut().result.take();
-    out
-}
-
-fn vault_lock_commit(state: &Rc<RefCell<VaultLockState>>) {
-    let maybe = state.try_borrow().ok().map(|s| {
-        // SAFETY: Queries checkbox state.
-        let remove_original =
-            unsafe { SendMessageW(s.remove_check, BM_GETCHECK, WPARAM(0), LPARAM(0)) }.0 != 0;
-        (s.hwnd, remove_original)
-    });
-    let Some((hwnd, remove_original)) = maybe else {
-        return;
-    };
-    if let Ok(mut s) = state.try_borrow_mut() {
-        s.result = Some(VaultLockDialogResult { remove_original });
-        s.done = true;
-    }
-    // SAFETY: Closes modal dialog.
-    let _ = unsafe { DestroyWindow(hwnd) };
-}
-
-fn clone_vault_lock_state(hwnd: HWND) -> Option<Rc<RefCell<VaultLockState>>> {
-    // SAFETY: Reads `Rc<RefCell<VaultLockState>>` from `GWLP_USERDATA`.
-    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
-    if raw == 0 {
-        return None;
-    }
-    let ptr = raw as *const RefCell<VaultLockState>;
-    // SAFETY: Increments strong count for this message frame.
-    unsafe {
-        Rc::increment_strong_count(ptr);
-        Some(Rc::from_raw(ptr))
-    }
-}
-
-unsafe extern "system" fn vault_lock_dlg_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if msg == WM_NCDESTROY {
-        // SAFETY: Reclaims owned `Rc<RefCell<VaultLockState>>` once.
-        let raw = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
-        if raw != 0 {
-            let rc = unsafe { Rc::from_raw(raw as *const RefCell<VaultLockState>) };
-            if let Ok(mut s) = rc.try_borrow_mut() {
-                s.done = true;
-                delete_font(s.font);
-            }
-            drop(rc);
-        }
-        return LRESULT(0);
-    }
-    if let Some(state_rc) = clone_vault_lock_state(hwnd) {
-        match msg {
-            WM_SETFOCUS => {
-                if let Ok(s) = state_rc.try_borrow() {
-                    // SAFETY: Focuses checkbox control.
-                    let _ = unsafe { SetFocus(s.remove_check) };
-                }
-                return LRESULT(0);
-            }
-            WM_COMMAND => {
-                let id = wparam.0 & 0xFFFF;
-                match id {
-                    ID_DLG_OK => vault_lock_commit(&state_rc),
-                    ID_DLG_CANCEL => {
-                        if let Ok(mut s) = state_rc.try_borrow_mut() {
-                            s.done = true;
-                        }
-                        // SAFETY: Destroys modal dialog.
-                        let _ = unsafe { DestroyWindow(hwnd) };
-                    }
-                    _ => {}
-                }
-                return LRESULT(0);
-            }
-            WM_CLOSE => {
-                if let Ok(mut s) = state_rc.try_borrow_mut() {
-                    s.done = true;
-                }
-                // SAFETY: Destroys modal dialog.
-                let _ = unsafe { DestroyWindow(hwnd) };
-                return LRESULT(0);
-            }
-            _ => {}
-        }
-    }
-    // SAFETY: Standard default window procedure.
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-}
 
 struct PassPromptState {
     hwnd: HWND,
@@ -1467,6 +1280,7 @@ fn pass_prompt_commit(state: &Rc<RefCell<PassPromptState>>) {
         return;
     };
     if pw.is_empty() {
+        UiaAnnouncer::announce(hwnd, "Enter your vault password to unlock.");
         return;
     }
     if let Ok(mut s) = state.try_borrow_mut() {

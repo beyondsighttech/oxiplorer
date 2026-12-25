@@ -46,14 +46,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, KillTimer, MoveWindow, PostMessageW, PostQuitMessage, SendMessageW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenuEx,
     BM_CLICK, BS_FLAT, GWLP_USERDATA, HMENU, HSHELL_REDRAW, HSHELL_TASKMAN, HSHELL_WINDOWACTIVATED,
-    HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_DISPLAYCHANGE, WM_ERASEBKGND,
-    WM_INPUTLANGCHANGE, WM_KEYDOWN, WM_LBUTTONUP, WM_NCDESTROY, WM_POWERBROADCAST, WM_RBUTTONUP,
-    WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE, WM_TIMER, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_APPWINDOW, WS_EX_CONTROLPARENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
-    WS_VISIBLE,
+    HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED, MF_SEPARATOR, MF_STRING, MSG, SC_CLOSE,
+    SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_COPYDATA, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_INPUTLANGCHANGE, WM_KEYDOWN, WM_LBUTTONUP,
+    WM_NCDESTROY, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE,
+    WM_TIMER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_CONTROLPARENT, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 
 const ID_TB_START: usize = 6001;
@@ -79,8 +78,8 @@ pub struct TaskbarCallbacks {
     pub on_open_run: Rc<dyn Fn(HWND)>,
     /// Invoked when Show Desktop is clicked.
     pub on_show_desktop: Rc<dyn Fn()>,
-    /// Invoked when right-clicking Start (`Win+X` Quick Link menu).
-    pub on_quick_link: Rc<dyn Fn(HWND)>,
+    /// Invoked when right-clicking Start (`Win+X` Quick Link menu). Bool indicates keyboard launch.
+    pub on_quick_link: Rc<dyn Fn(HWND, bool)>,
     /// Invoked when launching File Explorer from taskbar settings menu.
     pub on_open_explorer: Rc<dyn Fn(Location)>,
     /// Invoked when "Hide Desktop" is toggled in OxiPlorer Settings.
@@ -285,14 +284,18 @@ impl TaskbarWindow {
         Ok(hwnd)
     }
 
-    /// Re-applies updated `AppConfig` taskbar density and element visibility live.
-    pub fn reload_settings(taskbar_hwnd: HWND) {
-        if let Some(state_rc) = clone_taskbar_state(taskbar_hwnd) {
-            if let Ok(mut tb) = state_rc.try_borrow_mut() {
-                tb.rebuild_pinned_buttons();
-                tb.apply_taskbar_style_live();
-            }
+    fn reload_settings(&mut self) {
+        let Ok(updated) = AppConfig::try_load(&AppConfig::default_config_path()) else {
+            return;
+        };
+        let show_desktop = updated.show_desktop;
+        let pins_changed = self.config.borrow().taskbar_pins != updated.taskbar_pins;
+        *self.config.borrow_mut() = updated;
+        if pins_changed {
+            self.rebuild_pinned_buttons();
         }
+        self.apply_taskbar_style_live();
+        (self.callbacks.on_desktop_visibility)(show_desktop);
     }
 
     /// Moves keyboard focus to the Start/Taskbar strip (`Win+T` / `Alt+Shift+T`).
@@ -314,10 +317,11 @@ impl TaskbarWindow {
         if let Some(state_rc) = clone_taskbar_state(taskbar_hwnd) {
             if let Ok(tb) = state_rc.try_borrow() {
                 let target = tb
-                    .tray_buttons
-                    .first()
-                    .map(|(b, _)| *b)
-                    .unwrap_or(tb.vol_btn);
+                    .focus_zones()
+                    .into_iter()
+                    .find(|(name, _)| *name == "System tray")
+                    .and_then(|(_, items)| items.first().copied())
+                    .unwrap_or(tb.start_btn);
                 // SAFETY: Brings taskbar to foreground and focuses first tray indicator button.
                 unsafe {
                     let _ = SetForegroundWindow(taskbar_hwnd);
@@ -356,7 +360,13 @@ impl TaskbarWindow {
             let _ = set_work_area(self.appbar.work_area());
         }
         self.refresh_sensors();
+        // SAFETY: If the active button disappears, restore focus to a visible taskbar control.
+        let focused = unsafe { GetFocus() };
+        let had_focus = unsafe { IsChild(self.hwnd, focused) }.as_bool();
         self.layout();
+        if had_focus && !unsafe { IsWindowVisible(focused) }.as_bool() {
+            let _ = unsafe { SetFocus(self.start_btn) };
+        }
     }
 
     fn rebuild_pinned_buttons(&mut self) {
@@ -1053,26 +1063,19 @@ fn show_taskbar_settings_menu_modal(state_rc: &Rc<RefCell<TaskbarWindow>>) {
     };
     let entries = [
         (
-            1usize,
-            "Start menu: Windows &11",
-            start_style == StartMenuStyle::Win11,
+            if start_style == StartMenuStyle::Win11 {
+                2
+            } else {
+                1
+            },
+            crate::settings_dialog::start_style_action(start_style),
         ),
-        (
-            2,
-            "Start menu: Classic Windows &7",
-            start_style == StartMenuStyle::ClassicWin7,
-        ),
-        (
-            3,
-            "&Uncluttered taskbar",
-            tb_style == TaskbarStyle::Uncluttered,
-        ),
+        (3, crate::settings_dialog::taskbar_style_action(tb_style)),
     ];
-    for (id, label, checked) in entries {
+    for (id, label) in entries {
         let w = to_wide(label);
-        let flag = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
-        // SAFETY: Appends menu item to owned popup menu.
-        let _ = unsafe { AppendMenuW(menu, flag, id, PCWSTR(w.as_ptr())) };
+        // SAFETY: Appends one action per setting to the owned popup.
+        let _ = unsafe { AppendMenuW(menu, MF_STRING, id, PCWSTR(w.as_ptr())) };
     }
     // SAFETY: Appends separator and quick utilities.
     unsafe {
@@ -1109,19 +1112,21 @@ fn show_taskbar_settings_menu_modal(state_rc: &Rc<RefCell<TaskbarWindow>>) {
 
     match cmd {
         1 => {
-            {
-                let mut cfg = config.borrow_mut();
-                cfg.start_menu_style = StartMenuStyle::Win11;
-                let _ = cfg.save(&AppConfig::default_config_path());
+            let mut updated = config.borrow().clone();
+            updated.start_menu_style = StartMenuStyle::Win11;
+            if !crate::preferences::save(hwnd, &updated) {
+                return;
             }
+            *config.borrow_mut() = updated;
             UiaAnnouncer::announce(hwnd, "Start menu set to Windows 11 style");
         }
         2 => {
-            {
-                let mut cfg = config.borrow_mut();
-                cfg.start_menu_style = StartMenuStyle::ClassicWin7;
-                let _ = cfg.save(&AppConfig::default_config_path());
+            let mut updated = config.borrow().clone();
+            updated.start_menu_style = StartMenuStyle::ClassicWin7;
+            if !crate::preferences::save(hwnd, &updated) {
+                return;
             }
+            *config.borrow_mut() = updated;
             UiaAnnouncer::announce(hwnd, "Start menu set to Classic Windows 7 style");
         }
         3 => {
@@ -1130,11 +1135,12 @@ fn show_taskbar_settings_menu_modal(state_rc: &Rc<RefCell<TaskbarWindow>>) {
             } else {
                 TaskbarStyle::Uncluttered
             };
-            {
-                let mut cfg = config.borrow_mut();
-                cfg.taskbar_style = next;
-                let _ = cfg.save(&AppConfig::default_config_path());
+            let mut updated = config.borrow().clone();
+            updated.taskbar_style = next;
+            if !crate::preferences::save(hwnd, &updated) {
+                return;
             }
+            *config.borrow_mut() = updated;
             if let Ok(mut tb) = state_rc.try_borrow_mut() {
                 tb.apply_taskbar_style_live();
             }
@@ -1151,11 +1157,10 @@ fn show_taskbar_settings_menu_modal(state_rc: &Rc<RefCell<TaskbarWindow>>) {
             let current = config.borrow().clone();
             if let Some(updated) = crate::settings_dialog::show_settings_dialog(hwnd, &current) {
                 let show_desk = updated.show_desktop;
-                {
-                    let mut cfg = config.borrow_mut();
-                    *cfg = updated;
-                    let _ = cfg.save(&AppConfig::default_config_path());
+                if !crate::preferences::save(hwnd, &updated) {
+                    return;
                 }
+                *config.borrow_mut() = updated;
                 if let Ok(mut tb) = state_rc.try_borrow_mut() {
                     tb.apply_taskbar_style_live();
                 }
@@ -1209,6 +1214,12 @@ impl TaskbarWindow {
         }
 
         zones.push(("Show desktop", vec![self.show_desk_btn]));
+        // A button can be hidden by preferences, a hidden parent or a narrow monitor.
+        // Never put an unreachable control in the screen reader's focus order.
+        zones.retain_mut(|(_, items)| {
+            items.retain(|h| unsafe { IsWindowVisible(*h) }.as_bool());
+            !items.is_empty()
+        });
         zones
     }
 }
@@ -1453,14 +1464,15 @@ unsafe extern "system" fn taskbar_wnd_proc(
             WM_CONTEXTMENU => {
                 let source_hwnd = HWND(wparam.0 as *mut _);
                 enum CtxKind {
-                    QuickLink(Rc<dyn Fn(HWND)>),
+                    QuickLink(Rc<dyn Fn(HWND, bool)>, bool),
                     WindowBtn(HWND),
                     TrayIcon(TrayIconState),
                     Background,
                 }
+                let from_keyboard = lparam.0 == -1;
                 let kind = state_rc.try_borrow().ok().map(|tb| {
                     if source_hwnd == tb.start_btn {
-                        CtxKind::QuickLink(Rc::clone(&tb.callbacks.on_quick_link))
+                        CtxKind::QuickLink(Rc::clone(&tb.callbacks.on_quick_link), from_keyboard)
                     } else if let Some((_, info)) =
                         tb.window_buttons.iter().find(|(b, _)| *b == source_hwnd)
                     {
@@ -1475,11 +1487,17 @@ unsafe extern "system" fn taskbar_wnd_proc(
                 });
                 if let Some(k) = kind {
                     match k {
-                        CtxKind::QuickLink(f) => f(hwnd),
+                        CtxKind::QuickLink(f, kbd) => f(hwnd, kbd),
                         CtxKind::WindowBtn(target) => show_window_button_menu(hwnd, target),
                         CtxKind::TrayIcon(icon) => forward_tray_callback(&icon, true),
                         CtxKind::Background => show_taskbar_settings_menu_modal(&state_rc),
                     }
+                }
+                return LRESULT(0);
+            }
+            m if crate::preferences::changed(m) => {
+                if let Ok(mut tb) = state_rc.try_borrow_mut() {
+                    tb.reload_settings();
                 }
                 return LRESULT(0);
             }
@@ -1503,6 +1521,28 @@ unsafe extern "system" fn taskbar_wnd_proc(
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
                 if let Ok(mut tb) = state_rc.try_borrow_mut() {
                     tb.theme = detect_theme();
+                    apply_window_theme(hwnd, &tb.theme, false);
+                    for btn in [
+                        tb.start_btn,
+                        tb.run_btn,
+                        tb.vol_btn,
+                        tb.net_btn,
+                        tb.bat_btn,
+                        tb.kb_btn,
+                        tb.clock_btn,
+                        tb.show_desk_btn,
+                    ] {
+                        apply_control_theme(btn, &tb.theme);
+                    }
+                    for &btn in &tb.pin_buttons {
+                        apply_control_theme(btn, &tb.theme);
+                    }
+                    for &(btn, _) in &tb.window_buttons {
+                        apply_control_theme(btn, &tb.theme);
+                    }
+                    for &(btn, _) in &tb.tray_buttons {
+                        apply_control_theme(btn, &tb.theme);
+                    }
                     tb.apply_taskbar_style_live();
                 }
                 // SAFETY: Repaints taskbar with refreshed theme colors.

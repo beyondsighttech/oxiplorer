@@ -246,7 +246,17 @@ fn try_normalize_extended_wide(wide: &[u16]) -> Option<Vec<u16>> {
         return Some(out);
     }
 
-    // 3. Drive-absolute path (`C:\...` or `C:/...`).
+    // 3. Bare drive letter (`D:` or `d:`) -> treat as drive root `\\?\D:\`.
+    if wide.len() == 2 && is_ascii_alpha(wide[0]) && wide[1] == COLON {
+        let drive_upper = if wide[0] >= u16::from(b'a') && wide[0] <= u16::from(b'z') {
+            wide[0] - 32
+        } else {
+            wide[0]
+        };
+        return Some(vec![BS, BS, Q, BS, drive_upper, COLON, BS, 0]);
+    }
+
+    // 4. Drive-absolute path (`C:\...` or `C:/...`).
     if wide.len() >= 3 && is_ascii_alpha(wide[0]) && wide[1] == COLON && is_slash(wide[2]) {
         let mut segs: Vec<&[u16]> = Vec::new();
         for seg in wide[3..].split(|&c| is_slash(c)).filter(|s| !s.is_empty()) {

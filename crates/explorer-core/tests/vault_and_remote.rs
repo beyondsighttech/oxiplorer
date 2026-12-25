@@ -8,6 +8,46 @@ use explorer_core::{
 };
 
 #[test]
+fn locking_again_never_overwrites_a_vault_or_deletes_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("notes.txt");
+    let vault = dir.path().join("notes.txt.oxivault");
+    fs::write(&source, b"new notes").unwrap();
+    fs::write(&vault, b"original vault").unwrap();
+    assert!(lock_to_vault(&source, "a new password", true).is_err());
+    assert!(
+        explorer_core::lock_to_vault_with_wrapped_key(&source, &[1; 32], &[2; 16], true).is_err()
+    );
+    assert_eq!(fs::read(vault).unwrap(), b"original vault");
+    assert_eq!(fs::read(source).unwrap(), b"new notes");
+}
+
+#[test]
+fn wrapped_key_reader_rejects_incomplete_vaults_before_unlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("truncated.oxivault");
+    for bytes in [
+        b"OXIVAULT\x01\x02\x00\x00\x00\x00".as_slice(),
+        b"OXIVAULT\x01\x02\x01\x00\x00\x00k",
+    ] {
+        let mut data = bytes.to_vec();
+        data.extend([0; 12]); // nonce only, no payload
+        fs::write(&path, data).unwrap();
+        assert!(explorer_core::read_vault_wrapped_key(&path).is_err());
+    }
+}
+
+#[test]
+fn missing_wrapped_key_keeps_the_original_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("notes.txt");
+    fs::write(&source, b"notes").unwrap();
+    assert!(explorer_core::lock_to_vault_with_wrapped_key(&source, &[1; 32], &[], true).is_err());
+    assert_eq!(fs::read(source).unwrap(), b"notes");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn test_vault_lock_unlock_file_and_wrong_password_rejected() {
     let dir = tempfile::tempdir().expect("tempdir");
     let secret = dir.path().join("notes.txt");
@@ -249,4 +289,31 @@ fn test_sftp_inline_password_rejected_clearly() {
         err.to_string().contains("SSH key"),
         "expected clear SSH key error, got: {err}"
     );
+}
+
+#[test]
+fn remote_ipv6_xml_entities_and_input_validation() {
+    let ipv6 = explorer_core::parse_remote_url("ftp://[::1]:2121/files").expect("parse ipv6");
+    assert_eq!(ipv6.display_url(), "ftp://[::1]:2121/files");
+
+    let xml = r#"<D:multistatus xmlns:D="DAV:">
+        <D:response><D:href>/dav/</D:href></D:response>
+        <D:response>
+            <D:href>/dav/R&amp;D%20Notes%20%26%20Specs.pdf</D:href>
+            <D:propstat><D:prop><D:getcontentlength>42</D:getcontentlength></D:prop></D:propstat>
+        </D:response>
+    </D:multistatus>"#;
+    let parsed = explorer_core::parse_webdav_propfind_xml(xml, "/dav/");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].name, "R&D Notes & Specs.pdf");
+    assert_eq!(parsed[0].size, 42);
+
+    let mut bad_host = ipv6.clone();
+    bad_host.host = "-oProxyCommand=bad".to_string();
+    assert!(explorer_core::list_remote_directory(&bad_host).is_err());
+
+    let mut bad_pass = ipv6;
+    bad_pass.username = Some("alice".to_string());
+    bad_pass.password = Some("pw\nurl = https://example.invalid".to_string());
+    assert!(explorer_core::list_remote_directory(&bad_pass).is_err());
 }

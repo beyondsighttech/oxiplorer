@@ -4,10 +4,11 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
-use explorer_core::AppConfig;
+use explorer_core::cli::normalize_drive_input;
+use explorer_core::{AppConfig, Location};
 use explorer_win32::shell_ops::shell_execute;
 use explorer_win32::theme::{apply_control_theme, apply_window_theme, detect_theme};
-use explorer_win32::uia::set_accessible_name;
+use explorer_win32::uia::{set_accessible_name, UiaAnnouncer};
 use explorer_win32::window::{
     create_ui_font, current_hinstance, delete_font, from_wide, register_window_class, to_wide,
     window_dpi,
@@ -22,13 +23,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, SetFocus, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GetNextDlgTabItem,
-    GetWindowLongPtrW, GetWindowTextW, IsChild, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, BM_GETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON,
-    CBS_AUTOHSCROLL, CBS_DROPDOWN, CB_ADDSTRING, GWLP_USERDATA, HMENU, MSG, SW_SHOWNORMAL,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_KEYDOWN, WM_NCDESTROY, WM_SETFOCUS,
-    WM_SETFONT, WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, GetDlgCtrlID, GetNextDlgTabItem,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsChild, IsWindowVisible,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, BM_CLICK,
+    BM_GETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, CBS_AUTOHSCROLL, CBS_DROPDOWN, CB_ADDSTRING,
+    CB_GETDROPPEDSTATE, GWLP_USERDATA, HMENU, MSG, SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CLOSE, WM_COMMAND, WM_KEYDOWN, WM_NCDESTROY, WM_SETFOCUS, WM_SETFONT, WS_CAPTION, WS_CHILD,
+    WS_EX_CONTROLPARENT, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 const RUN_DIALOG_CLASS: &str = "OxiPlorerRunDialog";
@@ -48,12 +49,16 @@ pub struct RunDialog {
     font: HFONT,
     combo: HWND,
     admin_check: HWND,
+    previous_focus: HWND,
+    open_explorer: Rc<dyn Fn(Location)>,
     config: Rc<RefCell<AppConfig>>,
 }
 
 impl RunDialog {
     /// Displays or focuses the Run dialog.
-    pub fn show(owner: HWND, config: Rc<RefCell<AppConfig>>) {
+    pub fn show(owner: HWND, config: Rc<RefCell<AppConfig>>, open_explorer: Rc<dyn Fn(Location)>) {
+        // SAFETY: Remember the invoking control to restore on Cancel.
+        let previous_focus = unsafe { GetFocus() };
         if let Some(existing) = ACTIVE_RUN_HWND.with(|c| *c.borrow()) {
             // SAFETY: Focuses already-open Run dialog.
             unsafe {
@@ -239,6 +244,8 @@ impl RunDialog {
             font,
             combo,
             admin_check,
+            previous_focus,
+            open_explorer,
             config,
         }));
         // SAFETY: Stores owned `Rc<RefCell<RunDialog>>` in `GWLP_USERDATA`; reclaimed in `WM_NCDESTROY`.
@@ -249,7 +256,8 @@ impl RunDialog {
     }
 
     fn take_command_to_execute(&self) -> Option<(HWND, String, Option<String>, bool)> {
-        let mut buf = [0u16; 1024];
+        // SAFETY: Query the entire command including long quoted paths.
+        let mut buf = vec![0u16; unsafe { GetWindowTextLengthW(self.combo) }.max(0) as usize + 1];
         // SAFETY: Reads command text from owned ComboBox.
         let len = unsafe { GetWindowTextW(self.combo, &mut buf) } as usize;
         let cmd = from_wide(&buf[..len.min(buf.len())]).trim().to_string();
@@ -260,27 +268,59 @@ impl RunDialog {
         let run_admin =
             unsafe { SendMessageW(self.admin_check, BM_GETCHECK, WPARAM(0), LPARAM(0)) }.0 != 0;
 
-        {
-            let mut cfg = self.config.borrow_mut();
-            cfg.push_run_mru(cmd.clone());
-            let _ = cfg.save(&AppConfig::default_config_path());
-        }
-
         let (program, args) = split_command_and_args(&cmd);
+        let program = normalize_drive_input(&program);
         Some((self.hwnd, program, args, run_admin))
     }
 }
 
+fn cancel_run(state: &Rc<RefCell<RunDialog>>) {
+    let (hwnd, focus) = {
+        let d = state.borrow();
+        (d.hwnd, d.previous_focus)
+    };
+    // SAFETY: No live borrow during teardown. The invoking control may have disappeared.
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        if IsWindowVisible(focus).as_bool() {
+            let _ = SetFocus(focus);
+        }
+    }
+}
+
 fn execute_run_command(state: &Rc<RefCell<RunDialog>>) {
-    let maybe = state
-        .try_borrow()
-        .ok()
-        .and_then(|d| d.take_command_to_execute());
-    if let Some((hwnd, program, args, run_admin)) = maybe {
-        let verb = run_admin.then_some("runas");
-        let _ = shell_execute(hwnd, Path::new(&program), verb, args.as_deref());
-        // SAFETY: Closes dialog after launching command; no `RefCell` borrow is held.
-        let _ = unsafe { DestroyWindow(hwnd) };
+    let Some((hwnd, program, args, run_admin)) = state.borrow().take_command_to_execute() else {
+        UiaAnnouncer::announce(state.borrow().hwnd, "Enter a command or folder path first.");
+        return;
+    };
+    let path = Path::new(&program);
+    let (config, open_explorer) = {
+        let d = state.borrow();
+        (Rc::clone(&d.config), Rc::clone(&d.open_explorer))
+    };
+    let folder = !run_admin && args.is_none() && path.is_dir();
+    if !folder {
+        if let Err(err) = shell_execute(hwnd, path, run_admin.then_some("runas"), args.as_deref()) {
+            UiaAnnouncer::announce(hwnd, &format!("Could not open the command. {err}"));
+            return;
+        }
+    }
+    {
+        let mut updated = config.borrow().clone();
+        let cmd = match args {
+            Some(arguments) if program.contains(' ') => format!("\"{program}\" {arguments}"),
+            Some(arguments) => format!("{program} {arguments}"),
+            None => program.clone(),
+        };
+        updated.push_run_mru(cmd);
+        if crate::preferences::save(hwnd, &updated) {
+            *config.borrow_mut() = updated;
+        }
+    }
+    // SAFETY: Tear down the popup before opening and focusing an Explorer window.
+    let _ = unsafe { DestroyWindow(hwnd) };
+    if folder {
+        open_explorer(Location::Path(path.to_path_buf()));
     }
 }
 
@@ -339,6 +379,16 @@ pub fn handle_run_dialog_key(msg: &MSG) -> bool {
         return false;
     }
     let vk = msg.wParam.0 as u16;
+    let Some(state_rc) = clone_run_state(dlg_hwnd) else {
+        return false;
+    };
+    let combo = state_rc.borrow().combo;
+    // SAFETY: Let the native dropdown commit or dismiss its selection without submitting Run.
+    if (vk == VK_ESCAPE.0 || vk == VK_RETURN.0)
+        && unsafe { SendMessageW(combo, CB_GETDROPPEDSTATE, WPARAM(0), LPARAM(0)) }.0 != 0
+    {
+        return false;
+    }
     if vk == VK_TAB.0 {
         // SAFETY: Queries shift state and current focus for dialog-style Tab traversal.
         let shift = unsafe { (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0 };
@@ -352,15 +402,19 @@ pub fn handle_run_dialog_key(msg: &MSG) -> bool {
         }
     }
     if vk == VK_ESCAPE.0 {
-        // SAFETY: Closes Run dialog on Escape.
-        let _ = unsafe { DestroyWindow(dlg_hwnd) };
+        cancel_run(&state_rc);
         return true;
     }
     if vk == VK_RETURN.0 {
-        if let Some(state_rc) = clone_run_state(dlg_hwnd) {
-            execute_run_command(&state_rc);
-            return true;
+        // SAFETY: Trigger the actual focused native button, including Cancel and Browse.
+        let focused = unsafe { GetFocus() };
+        match unsafe { GetDlgCtrlID(focused) } as usize {
+            ID_BTN_CANCEL | ID_BTN_BROWSE | ID_BTN_OK => {
+                let _ = unsafe { SendMessageW(focused, BM_CLICK, WPARAM(0), LPARAM(0)) };
+            }
+            _ => execute_run_command(&state_rc),
         }
+        return true;
     }
     false
 }
@@ -373,6 +427,9 @@ fn split_command_and_args(input: &str) -> (String, Option<String>) {
             let rest = after_q[end_q + 1..].trim();
             return (prog, (!rest.is_empty()).then(|| rest.to_string()));
         }
+    }
+    if s.contains(char::is_whitespace) && Path::new(s).exists() {
+        return (s.to_owned(), None);
     }
     match s.find(char::is_whitespace) {
         Some(idx) => {
@@ -418,18 +475,14 @@ unsafe extern "system" fn run_dialog_proc(
                 let id = wparam.0 & 0xFFFF;
                 match id {
                     ID_BTN_OK => execute_run_command(&state_rc),
-                    ID_BTN_CANCEL => {
-                        // SAFETY: Destroys Run dialog; no `RefCell` borrow held.
-                        let _ = unsafe { DestroyWindow(hwnd) };
-                    }
+                    ID_BTN_CANCEL => cancel_run(&state_rc),
                     ID_BTN_BROWSE => browse_for_program_modal(&state_rc),
                     _ => {}
                 }
                 return LRESULT(0);
             }
             WM_CLOSE => {
-                // SAFETY: Destroys Run dialog; no `RefCell` borrow held.
-                let _ = unsafe { DestroyWindow(hwnd) };
+                cancel_run(&state_rc);
                 return LRESULT(0);
             }
             _ => {}

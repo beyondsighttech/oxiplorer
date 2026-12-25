@@ -1,79 +1,96 @@
 # OxiPlorer
 
-**A fast, screen-reader-first, clean-room Rust rewrite of Windows File Explorer and the Windows Desktop Shell (`v0.1.0`).**
+**A fast, screen-reader-first Windows File Explorer and Desktop Shell written in Rust (`v0.2.0`).**
 
-`OxiPlorer` (`oxiplorer.exe`) is built directly on native Windows Win32, ComCtl32 v6, COM, Shell, DWM, WIC, Core Audio, WinRT Windows Hello, and UI Automation APIs (`windows` crate 0.58) with zero WebView, Electron, or XAML overhead. It is engineered from the ground up so folders with **1,000,000+ files** open, scroll, sort, filter, and announce to screen readers without hanging the UI thread.
+OxiPlorer (`oxiplorer.exe`) uses native Windows Win32, ComCtl32 v6, COM, Shell, DWM, Core Audio, Windows Hello, and UI Automation APIs directly — with no Electron, WebView, or XAML. It stays responsive even in folders with **1,000,000+ files**, and is designed to work smoothly with **NVDA, JAWS, and Narrator**.
+
+---
+
+## Quick Start
+
+### 1. Install (Recommended)
+Download **`OxiPlorer-Setup-0.2.0.exe`** from [GitHub Releases](https://github.com/beyondsighttech/oxiplorer/releases) and run it (no admin required).
+
+During setup, all Windows integration checkboxes are **optional and unchecked by default**:
+- **Register OxiPlorer as per-user default folder handler** — replaces File Explorer when opening folders, drives, or pressing `Win+E` (`--set-default-explorer`). Does **not** replace your taskbar or Start menu.
+- **Replace Windows Taskbar & Classic Start Menu with OxiPlorer** — enables OxiPlorer's Desktop, Taskbar, System Tray, and Start Menu (`--shell-install`). Sign out and back in to activate.
+- **Add OxiPlorer to current user PATH** — lets you run `oxiplorer` from any terminal.
+
+### 2. Portable ZIP
+Extract **`OxiPlorer-0.2.0-portable-x64.zip`** anywhere and run `oxiplorer.exe`. No installation needed.
+
+---
+
+## Using the Classic Windows 7 Start Menu & Taskbar
+
+Many users only enable *default folder handler* during setup and wonder why the Windows taskbar and Start menu didn't change. File Explorer replacement and Taskbar/Start Menu replacement are separate options.
+
+### Step 1: Try Preview Mode First (Safest)
+Preview runs OxiPlorer's taskbar and Start menu **side-by-side** with stock Windows Explorer without changing any registry keys:
+
+```powershell
+oxiplorer.exe --shell --preview
+```
+
+Or pick **Start taskbar preview** from the Start menu shortcut (`OxiPlorer (Shell Preview)`) or Explorer menu.
+
+- Press **`Alt+Shift+S`** (or click **Start** / press **`Enter`** on it) to open the Start Menu.
+- Press **`Alt+Shift+Q`** to exit Preview Mode cleanly.
+
+### Step 2: Switch Between Windows 11 & Classic Windows 7 Start Menu
+Inside the Start Menu:
+- Click (or Tab to + press `Enter` on) **Classic Win 7 Style** to switch immediately to the two-column Classic Windows 7 Start Menu (left: apps + search box; right: User, Documents, Downloads, Pictures, Music, Computer, Control Panel, Settings, Run..., Shut down).
+- Click **Win 11 Style** to switch back anytime.
+- You can also switch in **Tools → OxiPlorer Settings...** or by right-clicking the Taskbar background.
+
+Your choice is saved in `%APPDATA%\oxiplorer\config.json`.
+
+### Step 3: Replace the Windows Shell (Optional, Reversible)
+Once you like how Preview Mode works:
+- Either check **Replace Windows Taskbar & Classic Start Menu with OxiPlorer** in the installer, **or** run:
+
+```powershell
+oxiplorer.exe --shell-install
+```
+
+- **Sign out and sign back in** for Windows to launch OxiPlorer as your shell.
+- Only per-user `HKCU` registry keys are modified (never `HKLM`).
+
+### Roll Back to Windows Explorer Anytime
+Run the Start Menu shortcut **`OxiPlorer (Restore Windows Shell)`**, or run:
+
+```powershell
+oxiplorer.exe --restore-windows-shell
+oxiplorer.exe --unset-default-explorer
+```
+
+Before changing `HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell`, `--shell-install` also writes two standalone recovery files inside `%LOCALAPPDATA%\oxiplorer\`:
+- `restore-windows-explorer.bat` — run via Task Manager (`Ctrl+Shift+Esc` → *Run new task*) even if `oxiplorer.exe` is moved or deleted.
+- `restore-windows-explorer.reg` — standard Registry Editor rollback file.
+
+Uninstalling OxiPlorer also automatically rolls back its `HKCU` shell and folder-handler settings.
+
+> **Note:** On some Windows 10/11 builds or managed PCs, Windows policy may ignore per-user `HKCU\...\Winlogon\Shell`. Always test `--shell --preview` first. The taskbar currently targets the **primary monitor** only.
 
 ---
 
 ## Key Features
 
-### 1,000,000+ File Zero-Hang Engine (`explorer-core`)
-- **Structure-of-Arrays (`EntryStore`)**: 40-byte per-entry metadata records plus a contiguous UTF-8 string arena (~72.6 MiB total for 1,000,000 entries).
-- **Parallel Natural Sort & Filtering**: `rayon`-powered Windows-style natural sort (`file2 < file10`, folders first) offloaded off the UI thread for large folders, plus compiled glob/substring/size/extension filter predicates.
-- **Bitset Selection (`SelectionSet`)**: O(N/64) bulk `Select All` / invert / range selection (`~3 µs` on 1,000,000 rows) with O(1) `LVM_GETSELECTEDCOUNT` status bar updates.
-- **Streaming Enumeration & Live Watch**: Background `FindFirstFileExW` with `\\?\` extended-length paths (`> 260` chars), atomic generation cancellation, debounced overlapped `ReadDirectoryChangesW`, and parallel recursive search with reparse-point loop protection.
-- **Zero-Allocation Virtual Cell Formatting**: `LVS_OWNERDATA` virtual `SysListView32` queries only visible rows via `LVN_GETDISPINFOW` into thread-local UTF-16 scratch buffers with local timezone timestamps and configurable file extension visibility.
-
-### First-Class Screen Reader & Keyboard Accessibility
-- **100% Native Win32/ComCtl32 v6 Controls**: Virtual `SysListView32`, `SysTreeView32`, `SysTabControl32`, `Edit`, `msctls_statusbar32`, `ComboBox`, `ListBox`, `Button`, and native Win32 menu bar with embedded ComCtl32 v6, `PerMonitorV2` DPI, and `longPathAware` manifest.
-- **Immediate Focus & Full Keyboard Traversal**: Opens directly with focus on the **File list**; `Tab`/`Shift+Tab` moves across all controls and `F6`/`Shift+F6` cycles major panes; all modal dialogs and shell popups use `WS_EX_CONTROLPARENT`.
-- **UIA3 Accessible Names & O(1) `IGridProvider`**: Every control and symbol button (`New tab`, `Close tab`, `Back`, `Forward`, `Up`, `Refresh`, `Show desktop`, `More power options`, `Rename item`) exposes human-readable UIA names via a `ProviderOptions_OverrideProvider` subclass, and `VirtualListView` exposes O(1) `IGridProvider` (`RowCount`, `ColumnCount`, `GetItem(row, col)`) even across 1,000,000 virtual rows.
-- **Live Announcements (`UiaRaiseNotificationEvent`)**: Non-intrusive screen-reader feedback for NVDA, JAWS, and Narrator on folder load, sort, search, copy/cut/paste, delete, undo/redo, archive/vault operations, remote transfers, and shell toggles.
-- **High Contrast & Theme Fidelity**: Adapts to Windows 11 Light/Dark/Mica themes while disabling custom chrome whenever Windows High Contrast (`SPI_GETHIGHCONTRAST`) is active.
-
-### Clean File Explorer + Built-In Power Tools
-- **Uncluttered Chrome + Native Menu Bar**: Clean Tab bar, Address/Search bar, Navigation tree, Virtual File list, Status bar, and standard 6-menu bar (`Alt+F` File, `Alt+E` Edit, `Alt+V` View, `Alt+G` Go, `Alt+T` Tools, `Alt+H` Help).
-- **Immediate Full Classic Right-Click Menus**: Full native Windows `IContextMenu` / `IContextMenu2` / `IContextMenu3` shell extensions on first right-click or `Shift+F10` / `Menu` key — no "Show more options" detour.
-- **Built-In Multi-Format Archive Manager** (no 7-Zip required):
-  - **Compress (`Compress to Archive...`)**: Accessible dialog choosing format (`.zip`, `.7z`, `.tar.zst`, `.tar.gz`, `.tar.xz`, `.tar.bz2`, `.tar`, `.iso`), compression level (*Store / Fast / Normal / Maximum*), destination folder, and optional AES-256 password for `.zip`.
-  - **Extract (`Extract Archive...`)**: Accessible dialog supporting `.zip` (including AES-256 password-protected), `.7z`, `.rar`, `.iso`, `.tar.*`, and `.cab` with Zip-Slip path traversal protection and *"Open extracted folder when complete"*.
-- **Windows Hello File & Folder Vaults (`.oxivault`)**:
-  - Protect any file or folder with authenticated **AES-256-GCM** encryption whose random 256-bit key is wrapped via Windows DPAPI (`CryptProtectData`).
-  - Unlocking triggers the native Windows Security / **Windows Hello** prompt (PIN, fingerprint, face, or Windows password) via `IUserConsentVerifierInterop` — no separate per-file passwords to manage.
-  - Pre-checks Windows Hello availability before locking, leaves *"Remove unencrypted original"* unchecked by default, and auto-renames on unlock collision so existing files are never overwritten.
-- **Async FTP / FTPS / SFTP / WebDAV Client**:
-  - Connect via **Tools → Connect FTP / SFTP / WebDAV Server...** or type `ftp://`, `ftps://`, `sftp://`, `dav://`, or `davs://` directly in the Address bar (`Alt+D`).
-  - Browse remote folders, download files, and upload files (**Tools → Upload File to Current Remote Folder...**) asynchronously in the exact same File list UI with zero lag (stdin `curl -K -` auth for FTP/FTPS/WebDAV; OpenSSH key auth for SFTP).
-- **Complete File Operations**: Native `IFileOperation` copy/move/delete/rename with progress dialogs and Recycle Bin (`$I`/`$R` parser + Restore), multi-level Undo/Redo (`Ctrl+Z` / `Ctrl+Y`), inline stem-selected rename (`F2` and immediately after `Ctrl+Shift+N`), Properties (`Alt+Enter`), clipboard `CF_HDROP`, OLE Drag & Drop, and network share mapping.
-
-### Full Windows Shell Replacement (`--shell`) & Settings Dialog
-- **OxiPlorer Settings Dialog** (**Tools → OxiPlorer Settings...** or right-click Taskbar → **OxiPlorer Settings...**): Customize Start Menu style (*Windows 11* / *Classic Windows 7*), Taskbar mode (*Standard* / *Uncluttered*), **Hide Desktop completely** (taskbar + apps only), individual visibility toggles for every Taskbar element (*Run button, Pinned apps, Running windows, System tray icons, Volume, Network, Battery, Keyboard layout, Clock, Show Desktop*), hidden files, and file extensions — saved in `%APPDATA%\oxiplorer\config.json` and applied live.
-- **Multi-Monitor Desktop Host**: WIC wallpaper renderer across all monitors plus virtual Desktop `SysListView32` icons and `Win+D` / `Win+M` Show Desktop (can be hidden completely in Settings).
-- **Grouped Accessible Taskbar & System Tray**: `Shell_TrayWnd`, `AppBarManager` (`WM_COPYDATA` `APPBARDATA` + `SPI_SETWORKAREA`), `TrayNotifyWnd` (`SHELLTRAYDATA` / `NOTIFYICONDATAW32` v0–v4 + `TaskbarCreated` broadcast + callback forwarding), pinned apps, live window buttons (diffed in-place to preserve focus), Core Audio Volume/Mute, Network, Battery, Keyboard/IME, and Clock. `Tab` switches logical Taskbar zones (*Start → Running applications → System tray → Show desktop*) and `Left`/`Right`/`Home`/`End` moves within each zone.
-- **Live-Switchable Start Menu (Windows 11 & Classic Windows 7)**, **Win+R Run Dialog** (with MRU history, Browse, Run as Admin), and **Win+X Quick Link Menu**.
-- **Safe Per-User Shell Switcher**: Modifies only per-user `HKCU` keys and automatically writes one-click `restore-windows-explorer.bat` and `restore-windows-explorer.reg` recovery files before any change.
-
-### Versioning, GitHub Auto-Updater & Windows Installer
-- **Native PE Version Info**: Embedded Win32 `VERSIONINFO` (`0.1.0`), `oxiplorer.exe --version`, and **Help → About OxiPlorer...**.
-- **GitHub Releases Auto-Updater**: **Help → Check for Updates (GitHub)...** or `oxiplorer.exe --check-update` checks the latest GitHub Release asynchronously, downloads the HTTPS installer, and prompts to upgrade.
-- **Inno Setup Installer**: `installer/oxiplorer.iss` compiles a per-user `OxiPlorer-Setup-<version>.exe` installer with Start Menu shortcuts, optional Desktop icon, optional PATH entry, optional reversible HKCU folder handler, and clean HKCU rollback on uninstall.
-
----
-
-## Architecture
-
-```text
-oxiplorer (Cargo workspace)
-├── crates/explorer-core   # Pure Rust 1M+ engine: EntryStore SoA, rayon sort/filter,
-│                          # SelectionSet, zero-alloc UTF-16 formatters, async FS enum,
-│                          # overlapped watcher, recursive search, tabs, Undo/Redo,
-│                          # multi-format archives, AES-256-GCM vault, FTP/SFTP/WebDAV,
-│                          # GitHub Releases updater, Recycle Bin & shell state models
-├── crates/explorer-win32  # Safe Win32/COM/UIA wrappers: DPI/ComCtl32, Light/Dark/HighContrast
-│                          # theme, UiaAnnouncer + UIA3 Name override provider, VirtualListView
-│                          # + O(1) IGridProvider override, NavTreeView, classic IContextMenu,
-│                          # IFileOperation, clipboard/OLE DnD, Windows Hello + DPAPI auth,
-│                          # UWP AppsFolder, OS sensors, WIC wallpaper, HKCU shell switcher
-├── crates/explorer-app    # `oxiplorer.exe` binary: Tabbed ExplorerWindow, SettingsDialog,
-│                          # Compress/Extract/Vault/Remote dialogs, DesktopWindow, TaskbarWindow,
-│                          # StartMenuWindow (Win 11 / Classic Win 7), RunDialog, QuickLink,
-│                          # ShellSession, live IUIAutomation test suite
-├── installer/             # Inno Setup script (`oxiplorer.iss`) for Windows installer
-└── .github/workflows/     # CI (`ci.yml`) and tagged Release + Installer (`release.yml`)
-```
-
-All code is a 100% clean-room MIT-licensed Rust implementation over public Windows SDK APIs and documented shell interop protocols.
+- **1,000,000+ File Engine**: Parallel natural sorting (`file2 < file10`, folders first), fast compiled filters (`ext:pdf`, `>5MB`, `kind:folder`, quoted phrases, `!exclude`), bitset selection, long-path (`\\?\`) support, and live directory watching without freezing the UI.
+- **Screen-Reader-First Accessibility**:
+  - Native Win32/ComCtl32 v6 controls (`SysListView32`, `SysTreeView32`, `SysTabControl32`, `Edit`, `ListBox`, `Button`).
+  - Focus opens directly on the **File list**; every control has a clear UIA3 accessible name.
+  - O(1) UIA `IGridProvider` across 1,000,000 virtual rows.
+  - Live `UiaRaiseNotificationEvent` announcements for navigation, sort, search, file ops, archives, remote transfers, and errors.
+  - Full Windows **High Contrast** support (disables custom chrome automatically).
+- **Classic Full Right-Click Menus**: Native Windows `IContextMenu` extensions appear immediately on right-click or `Shift+F10` / `Menu` key — no *"Show more options"* step.
+- **Built-In Archives (no 7-Zip needed)**:
+  - Compress to `.zip` (optional AES-256 password), `.7z`, `.tar.zst`, `.tar.gz`, `.tar.xz`, `.tar.bz2`, `.tar`, or `.iso`.
+  - Extract `.zip`, `.7z`, `.rar`, `.iso`, `.tar.*`, and `.cab` with path-traversal (Zip-Slip), ADS, and symlink/reparse safety guards.
+- **Existing `.oxivault` Unlock**: Existing `.oxivault` files can still be unlocked via Windows Hello or password without overwriting existing files. (Creating new `.oxivault` files is intentionally not in the UI.)
+- **Async FTP / FTPS / SFTP / WebDAV**: Open remote servers from **Tools → Connect FTP / SFTP / WebDAV Server...** or type `ftp://`, `ftps://`, `sftp://`, `dav://`, or `davs://` in the Address bar (`Alt+D`).
+- **Command Search & Quick Access**: Press `Ctrl+Shift+P` to search and run any Explorer command from the keyboard; reopen closed tabs from **Go**; pin folders to Quick Access.
+- **Safe Updates**: **Help → Check for Updates (GitHub)...** or `oxiplorer.exe --check-update` verifies installer size and SHA-256 before prompting. Background update checks are **off by default** (opt-in inside Settings).
 
 ---
 
@@ -82,106 +99,99 @@ All code is a 100% clean-room MIT-licensed Rust implementation over public Windo
 ### File Explorer
 | Shortcut | Action |
 |---|---|
-| `Tab` / `Shift+Tab` | Move focus across all controls |
-| `F6` / `Shift+F6` | Cycle major panes (Tabs, Address bar, Search, Navigation pane, File list, Status bar) |
-| `Alt+F / E / V / G / T / H` | Open native Menu bar (File, Edit, View, Go, Tools, Help) |
-| `Ctrl+T` / `Ctrl+W` / `Ctrl+Tab` / `Ctrl+1..9` | New tab / Close tab / Switch tabs (works from any pane) |
-| `Ctrl+N` | Open new Explorer window |
-| `Alt+D` / `Ctrl+L` / `F4` | Focus Address bar (supports local paths, UNC, `ftp://`, `ftps://`, `sftp://`, `dav://`, `davs://`) |
-| `Ctrl+F` / `Ctrl+E` | Focus Search box (`Enter` for recursive search; `Escape` clears and returns to File list) |
+| `Tab` / `Shift+Tab` | Move between controls |
+| `F6` / `Shift+F6` | Cycle panes (Tabs, Address bar, Search, Navigation pane, File list, Status bar) |
+| `Alt+F / E / V / G / T / H` | Open File, Edit, View, Go, Tools, or Help menu |
+| `Ctrl+Shift+P` | Command Search |
+| `Ctrl+T` / `Ctrl+W` / `Ctrl+Tab` / `Ctrl+1..9` | New tab / Close tab / Switch tabs |
+| `Ctrl+N` | Open a new Explorer window |
+| `Alt+D` / `Ctrl+L` / `F4` | Focus Address bar |
+| `Ctrl+F` / `Ctrl+E` | Focus Search box (`Enter` searches subfolders; `Escape` clears and returns to File list) |
 | `Alt+Left` / `Alt+Right` / `Alt+Up` / `Backspace` | Back / Forward / Up one folder |
-| `Enter` | Open selected file, folder, remote folder/file, or unlock `.oxivault` via Windows Hello |
-| `F2` | Inline rename (auto-selects filename stem, excluding extension) |
-| `F5` | Refresh current folder |
-| `Shift+F10` / `Menu` (`Apps`) | Open full classic context menu (includes Compress, Extract, Windows Hello Protect/Unlock, Open in new tab, Copy as path) |
-| `Alt+Enter` | Open native Windows Properties dialog |
+| `Enter` | Open item (or unlock `.oxivault`) |
+| `F2` | Inline rename (selects name stem without extension) |
+| `F5` | Refresh folder |
+| `Shift+F10` / `Apps` (`Menu`) | Open full classic context menu |
+| `Alt+Enter` | Properties dialog |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` / `Ctrl+Shift+C` | Copy / Cut / Paste / Copy full paths |
-| `Ctrl+A` / `Ctrl+Shift+N` | Select all / Create new folder (and enter inline rename) |
-| `Delete` / `Shift+Delete` | Move to Recycle Bin / Permanent delete (with confirmation) |
-| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo file operation |
-| `Ctrl+H` | Toggle hidden files |
+| `Ctrl+A` / `Ctrl+Shift+N` | Select all / Create new folder |
+| `Delete` / `Shift+Delete` | Recycle Bin / Permanent delete (with confirmation) |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
+| `Ctrl+H` | Show / hide hidden files |
 
-### Full Shell (`--shell`) & Preview (`--shell --preview`)
+### Shell (`--shell`) & Preview (`--shell --preview`)
 | Full Shell | Preview Mode | Action |
 |---|---|---|
-| `Win` / `Ctrl+Esc` | `Alt+Shift+S` (or `Ctrl+Alt+S`) | Toggle Start Menu (Windows 11 or Classic Windows 7) |
+| `Win` / `Ctrl+Esc` | `Alt+Shift+S` (or `Ctrl+Alt+S`) | Open / close Start Menu |
 | `Win+E` | `Alt+Shift+E` | Open OxiPlorer File Explorer |
 | `Win+R` | `Alt+Shift+R` | Open Run dialog |
-| `Win+D` / `Win+M` | — | Toggle Show Desktop |
-| `Win+T` / `Win+B` | `Alt+Shift+T` | Focus Taskbar (`Tab` switches zones; `Left`/`Right` moves within zone) |
-| `Win+X` / Right-click Start | `Alt+Shift+X` | Open Quick Link menu |
-| — | `Alt+Shift+Q` | Exit `--shell --preview` cleanly |
-| Right-click Taskbar background | Right-click Taskbar background | Switch Start Menu style, toggle Uncluttered taskbar, or open **OxiPlorer Settings...** |
+| `Win+D` / `Win+M` | — | Show / restore Desktop |
+| `Win+T` / `Win+B` | `Alt+Shift+T` | Focus Taskbar (`Tab` moves between zones; `Left`/`Right` inside zone) |
+| `Win+X` / Right-click Start | `Alt+Shift+X` | Quick Link menu |
+| — | `Alt+Shift+Q` | Exit Preview Mode |
+
+Inside the Start Menu: type to search, press `Down` to move into the app list, `Up` on the first app to return to Search, `Enter` to launch, `Shift+F10` / `Apps` for Pin/Run-as-Admin options, and `Escape` to close and return focus.
 
 ---
 
-## Building, Testing & Packaging
+## Common CLI Commands
+
+```powershell
+oxiplorer.exe                         # Open File Explorer
+oxiplorer.exe C:\Windows              # Open a specific folder
+oxiplorer.exe /select,"C:\a\b.txt"    # Open folder and select a file
+oxiplorer.exe --new-window --synthetic-1m
+oxiplorer.exe --shell --preview       # Safe taskbar/Start preview
+oxiplorer.exe --shell-status          # Check HKCU registration status
+oxiplorer.exe --shell-install         # Register as per-user Windows shell
+oxiplorer.exe --restore-windows-shell # Restore default Windows shell
+oxiplorer.exe --set-default-explorer  # Handle folders/drives/Win+E
+oxiplorer.exe --unset-default-explorer
+oxiplorer.exe --check-update          # Check GitHub Releases for updates
+oxiplorer.exe --version
+oxiplorer.exe --help
+```
+
+---
+
+## Project Layout
+
+```text
+oxiplorer (Cargo workspace)
+├── crates/explorer-core   # 1M+ engine: EntryStore, sort/filter, selection, FS enum,
+│                          # watcher, search, tabs, Undo/Redo, archives, vault, remote, updater
+├── crates/explorer-win32  # Win32/COM/UIA wrappers: DPI, themes/High Contrast, UIA3 providers,
+│                          # virtual ListView, TreeView, context menus, clipboard, HKCU switcher
+├── crates/explorer-app    # oxiplorer.exe: Explorer, Settings, Desktop, Taskbar, Start Menu,
+│                          # Run dialog, Quick Link, ShellSession, live UIA tests
+├── installer/             # Inno Setup script (oxiplorer.iss)
+└── .github/workflows/     # CI (ci.yml) and tagged Release workflow (release.yml)
+```
+
+---
+
+## Build & Test from Source
 
 Requires Rust `1.80+` on Windows 10/11 (`x86_64-pc-windows-msvc`).
 
 ```powershell
-# Build release binary (target\release\oxiplorer.exe)
+# Build release binary
 cargo build --release
 
-# Run formatting, Clippy (strict -D warnings), and workspace unit/integration tests
+# Format check, strict Clippy, and workspace tests
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace -- --test-threads=1 --skip stress_1m_virtual
 
-# Run the 1,000,000-entry virtual benchmark (release mode)
+# 1,000,000-entry virtual benchmark
 cargo test -p explorer-core --release --test stress_1m -- --nocapture
 
-# Run live Windows IUIAutomation accessibility + 1M-row UI tests
-cargo test -p explorer-app --test uia_accessibility -- --test-threads=1 --nocapture
-
-# Build Windows Installer with Inno Setup 6/7 (outputs target\installer\OxiPlorer-Setup-0.1.0.exe)
+# Build Windows installer (Inno Setup 6 or 7)
 & "C:\Program Files\Inno Setup 7\ISCC.exe" installer\oxiplorer.iss
 ```
 
 ---
 
-## Running & Safe Shell Switching
-
-### 1. Standalone File Explorer & CLI
-```powershell
-.\target\release\oxiplorer.exe
-.\target\release\oxiplorer.exe C:\Windows
-.\target\release\oxiplorer.exe /select,"C:\Windows\notepad.exe"
-.\target\release\oxiplorer.exe --new-window --synthetic-1m
-.\target\release\oxiplorer.exe --help
-.\target\release\oxiplorer.exe --version
-.\target\release\oxiplorer.exe --check-update
-```
-
-### 2. Safe Side-by-Side Shell Preview (Recommended First)
-Test Desktop, Taskbar, System Tray, Win 11 / Classic Win 7 Start Menu, Uncluttered Taskbar, Run, and Win+X **without touching the registry or stopping Windows `explorer.exe`**:
-
-```powershell
-.\target\release\oxiplorer.exe --shell --preview
-```
-
-### 3. Install / Rollback as Per-User Windows Shell (`HKCU` Only)
-```powershell
-# Check current shell registration status
-.\target\release\oxiplorer.exe --shell-status
-
-# Install OxiPlorer as your per-user Windows shell (writes recovery scripts first)
-.\target\release\oxiplorer.exe --shell-install
-
-# Optional: also make OxiPlorer the default handler for folders/drives
-.\target\release\oxiplorer.exe --set-default-explorer
-
-# Instant rollback at any time (restores Windows shell & restarts C:\Windows\explorer.exe)
-.\target\release\oxiplorer.exe --restore-windows-shell
-.\target\release\oxiplorer.exe --unset-default-explorer
-```
-
-Before writing `HKCU\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell`, `--shell-install` automatically generates two standalone recovery files in `%LOCALAPPDATA%\oxiplorer\`:
-- `restore-windows-explorer.bat` — double-click or run from `Ctrl+Shift+Esc` → Task Manager → Run new task to restore stock `explorer.exe` even if `oxiplorer.exe` is moved or deleted.
-- `restore-windows-explorer.reg` — standard Registry Editor rollback file.
-
----
-
 ## License
 
-Licensed under the MIT License (see [LICENSE](LICENSE)).
+MIT License — see [LICENSE](LICENSE). All code is a clean-room Rust implementation over public Windows SDK APIs and documented shell interop protocols.

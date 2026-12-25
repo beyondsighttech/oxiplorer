@@ -135,7 +135,12 @@ fn stress_1m_virtual() {
     }
 
     // Restore full 1M view for selection, type-ahead, and viewport read benchmarks.
+    let restore_start = Instant::now();
     view.set_filter(FilterQuery::default());
+    eprintln!(
+        "Clear filter and restore all rows: {:?}",
+        restore_start.elapsed()
+    );
     assert_eq!(view.visible_len(), TOTAL_ENTRIES);
 
     // 5. Ctrl+A select_all() budget (< 5 ms).

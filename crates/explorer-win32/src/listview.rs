@@ -33,7 +33,7 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetWindowTextW, SendMessageW, HMENU, WINDOW_EX_STYLE, WINDOW_STYLE,
+    CreateWindowExW, SendMessageW, SetWindowTextW, HMENU, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_GETOBJECT, WM_NCDESTROY, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
 };
 
@@ -48,6 +48,7 @@ thread_local! {
 }
 
 /// Native Win32 `SysListView32` in `LVS_OWNERDATA` virtual mode.
+#[derive(Clone)]
 pub struct VirtualListView {
     hwnd: HWND,
 }
@@ -132,11 +133,20 @@ impl VirtualListView {
     /// Applies light/dark theme colors while strictly respecting Windows High Contrast.
     pub fn apply_theme(&self, theme: &ThemeState) {
         apply_control_theme(self.hwnd, theme);
-        if !theme.use_custom_chrome() {
-            return;
-        }
         // SAFETY: `self.hwnd` is a valid `SysListView32` handle.
         unsafe {
+            if !theme.use_custom_chrome() {
+                const CLR_DEFAULT: isize = 0xFF00_0000;
+                let _ = SendMessageW(self.hwnd, LVM_SETBKCOLOR, WPARAM(0), LPARAM(CLR_DEFAULT));
+                let _ = SendMessageW(
+                    self.hwnd,
+                    LVM_SETTEXTBKCOLOR,
+                    WPARAM(0),
+                    LPARAM(CLR_DEFAULT),
+                );
+                let _ = SendMessageW(self.hwnd, LVM_SETTEXTCOLOR, WPARAM(0), LPARAM(CLR_DEFAULT));
+                return;
+            }
             let bg = LPARAM(theme.colors.window_bg.0 as isize);
             let fg = LPARAM(theme.colors.window_fg.0 as isize);
             let _ = SendMessageW(self.hwnd, LVM_SETBKCOLOR, WPARAM(0), bg);
@@ -277,8 +287,10 @@ impl VirtualListView {
         rows
     }
 
-    /// Starts inline rename on `row` (`F2`) and pre-selects only the filename stem (excluding extension).
-    pub fn begin_inline_rename_stem(&self, row: usize) {
+    /// Always edit the actual on-disk name, even when extensions are hidden in the list.
+    pub fn begin_rename(&self, row: usize, name: &str, is_dir: bool) {
+        // SAFETY: The list must have keyboard focus before starting the native editor.
+        let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.hwnd) };
         // SAFETY: `self.hwnd` is valid; `LVM_EDITLABELW` returns the inline edit HWND.
         let edit_raw = unsafe { SendMessageW(self.hwnd, LVM_EDITLABELW, WPARAM(row), LPARAM(0)) }.0;
         let edit_hwnd = if edit_raw != 0 {
@@ -292,12 +304,11 @@ impl VirtualListView {
             return;
         }
         let _ = set_accessible_name(edit_hwnd, "Rename item");
-        let mut buf = [0u16; 512];
-        // SAFETY: `edit_hwnd` is valid and `buf` is a live writable UTF-16 slice.
-        let len = unsafe { GetWindowTextW(edit_hwnd, &mut buf) } as usize;
-        let name = from_wide(&buf[..len.min(buf.len())]);
+        let wide = to_wide(name);
+        // SAFETY: The edit copies the actual label before the temporary buffer is dropped.
+        let _ = unsafe { SetWindowTextW(edit_hwnd, PCWSTR(wide.as_ptr())) };
         let stem_utf16_len = match name.rfind('.') {
-            Some(dot_byte) if dot_byte > 0 => name[..dot_byte].encode_utf16().count(),
+            Some(dot_byte) if !is_dir && dot_byte > 0 => name[..dot_byte].encode_utf16().count(),
             _ => name.encode_utf16().count(),
         };
         // SAFETY: Selects characters `0..stem_utf16_len` inside the inline edit box.
@@ -528,7 +539,7 @@ impl IGridProvider_Impl for ListViewGridOverrideProvider_Impl {
         if row < 0 || row >= rows || column < 0 || column >= cols {
             return Err(Error::from(E_INVALIDARG));
         }
-        let mut buf = [0u16; 512];
+        let mut buf = vec![0u16; 4096];
         let mut lvi = LVITEMW {
             iSubItem: column,
             pszText: PWSTR(buf.as_mut_ptr()),

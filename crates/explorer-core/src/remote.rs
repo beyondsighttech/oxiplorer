@@ -85,7 +85,7 @@ impl RemoteUrl {
                 s.push('@');
             }
         }
-        s.push_str(&self.host);
+        push_formatted_host(&mut s, &self.host);
         if let Some(p) = self.port {
             s.push(':');
             s.push_str(&p.to_string());
@@ -154,7 +154,8 @@ impl RemoteUrl {
             RemoteProtocol::WebDavs => "https",
             RemoteProtocol::Sftp => "sftp",
         };
-        let mut url = format!("{scheme}://{}", self.host);
+        let mut url = format!("{scheme}://");
+        push_formatted_host(&mut url, &self.host);
         if let Some(p) = self.port {
             url.push(':');
             url.push_str(&p.to_string());
@@ -375,7 +376,8 @@ pub fn parse_webdav_propfind_xml(xml: &str, current_path: &str) -> Vec<RemoteEnt
         let Some(href_raw) = extract_tag_text(block, block_lower, "href") else {
             continue;
         };
-        let href_path = strip_url_origin(&href_raw);
+        let unescaped = unescape_xml_entities(&href_raw);
+        let href_path = strip_url_origin(&unescaped);
         let decoded = percent_decode(href_path);
         let norm_href = normalize_dav_path(&decoded);
         if norm_href == norm_cur {
@@ -415,13 +417,16 @@ pub fn list_remote_directory(url: &RemoteUrl) -> CoreResult<Vec<RemoteEntry>> {
     }
 }
 
-/// Downloads a remote file from FTP, FTPS, SFTP, or WebDAV to `dest_file`.
+/// Downloads a remote file from FTP, FTPS, SFTP, or WebDAV to `dest_file` atomically.
 pub fn download_remote_file(url: &RemoteUrl, dest_file: &Path) -> CoreResult<()> {
-    if let Some(parent) = dest_file.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
+    validate_remote_url(url)?;
+    let parent = dest_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let tmp_path = tmp.into_temp_path();
     match url.protocol {
         RemoteProtocol::Ftp
         | RemoteProtocol::Ftps
@@ -431,24 +436,32 @@ pub fn download_remote_file(url: &RemoteUrl, dest_file: &Path) -> CoreResult<()>
             cmd.arg("-fsSL")
                 .arg("--connect-timeout")
                 .arg("15")
+                .arg("--proto")
+                .arg("=ftp,ftps,http,https")
+                .arg("--proto-redir")
+                .arg("=ftp,ftps,http,https")
                 .arg("-o")
-                .arg(dest_file)
+                .arg(&tmp_path)
+                .arg("--")
                 .arg(url.curl_target_url(false));
             run_curl_with_auth(cmd, url, "remote download")?;
-            Ok(())
         }
         RemoteProtocol::Sftp => {
+            let local_str = tmp_path.to_string_lossy();
+            reject_control_chars(&local_str, "local destination path")?;
             let remote_escaped = url.remote_path.replace('"', r#"\""#);
-            let local_escaped = dest_file.to_string_lossy().replace('"', r#"\""#);
+            let local_escaped = local_str.replace('"', r#"\""#);
             let batch = format!("get \"{remote_escaped}\" \"{local_escaped}\"\n");
             run_sftp_batch(url, &batch)?;
-            Ok(())
         }
     }
+    tmp_path.persist_noclobber(dest_file).map_err(|e| e.error)?;
+    Ok(())
 }
 
 /// Uploads a local file to a remote FTP, FTPS, SFTP, or WebDAV destination.
 pub fn upload_remote_file(local_file: &Path, dest_url: &RemoteUrl) -> CoreResult<()> {
+    validate_remote_url(dest_url)?;
     match dest_url.protocol {
         RemoteProtocol::Ftp
         | RemoteProtocol::Ftps
@@ -458,14 +471,19 @@ pub fn upload_remote_file(local_file: &Path, dest_url: &RemoteUrl) -> CoreResult
             cmd.arg("-fsS")
                 .arg("--connect-timeout")
                 .arg("15")
+                .arg("--proto")
+                .arg("=ftp,ftps,http,https")
                 .arg("-T")
                 .arg(local_file)
+                .arg("--")
                 .arg(dest_url.curl_target_url(false));
             run_curl_with_auth(cmd, dest_url, "remote upload")?;
             Ok(())
         }
         RemoteProtocol::Sftp => {
-            let local_escaped = local_file.to_string_lossy().replace('"', r#"\""#);
+            let local_str = local_file.to_string_lossy();
+            reject_control_chars(&local_str, "local upload path")?;
+            let local_escaped = local_str.replace('"', r#"\""#);
             let remote_escaped = dest_url.remote_path.replace('"', r#"\""#);
             let batch = format!("put \"{local_escaped}\" \"{remote_escaped}\"\n");
             run_sftp_batch(dest_url, &batch)?;
@@ -475,34 +493,43 @@ pub fn upload_remote_file(local_file: &Path, dest_url: &RemoteUrl) -> CoreResult
 }
 
 fn list_ftp_via_curl(url: &RemoteUrl) -> CoreResult<Vec<RemoteEntry>> {
+    validate_remote_url(url)?;
     let mut cmd = curl_command();
     cmd.arg("-fsS")
         .arg("--connect-timeout")
         .arg("15")
         .arg("--max-time")
         .arg("30")
+        .arg("--proto")
+        .arg("=ftp,ftps")
+        .arg("--")
         .arg(url.curl_target_url(true));
     let stdout = run_curl_with_auth(cmd, url, "FTP listing")?;
     Ok(parse_ftp_list(&stdout))
 }
 
 fn list_webdav_via_curl(url: &RemoteUrl) -> CoreResult<Vec<RemoteEntry>> {
+    validate_remote_url(url)?;
     let mut cmd = curl_command();
     cmd.arg("-fsS")
         .arg("--connect-timeout")
         .arg("15")
         .arg("--max-time")
         .arg("30")
+        .arg("--proto")
+        .arg("=http,https")
         .arg("-X")
         .arg("PROPFIND")
         .arg("-H")
         .arg("Depth: 1")
+        .arg("--")
         .arg(url.curl_target_url(true));
     let stdout = run_curl_with_auth(cmd, url, "WebDAV listing")?;
     Ok(parse_webdav_propfind_xml(&stdout, &url.remote_path))
 }
 
 fn list_sftp_via_openssh(url: &RemoteUrl) -> CoreResult<Vec<RemoteEntry>> {
+    validate_remote_url(url)?;
     let escaped = url.remote_path.replace('"', r#"\""#);
     let batch = format!("ls -la \"{escaped}\"\n");
     let stdout = run_sftp_batch(url, &batch)?;
@@ -542,7 +569,8 @@ fn run_sftp_batch(url: &RemoteUrl, batch_cmds: &str) -> CoreResult<String> {
         Some(u) if !u.is_empty() => format!("{u}@{}", url.host),
         _ => url.host.clone(),
     };
-    cmd.arg(target)
+    cmd.arg("--")
+        .arg(target)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -579,7 +607,91 @@ fn curl_command() -> Command {
     });
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW_FLAG);
+    // Ignore user _curlrc for deterministic behavior across machines.
+    cmd.arg("--disable");
     cmd
+}
+
+fn push_formatted_host(out: &mut String, host: &str) {
+    if host.contains(':') && !host.starts_with('[') {
+        out.push('[');
+        out.push_str(host);
+        out.push(']');
+    } else {
+        out.push_str(host);
+    }
+}
+
+fn reject_control_chars(value: &str, label: &str) -> io::Result<()> {
+    if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Invalid control characters in {label}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_remote_url(url: &RemoteUrl) -> io::Result<()> {
+    if url.host.is_empty() || url.host.starts_with('-') || url.host.chars().any(char::is_whitespace)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid remote hostname",
+        ));
+    }
+    reject_control_chars(&url.host, "remote hostname")?;
+    reject_control_chars(&url.remote_path, "remote path")?;
+    if let Some(u) = &url.username {
+        reject_control_chars(u, "username")?;
+        if u.starts_with('-') && url.protocol == RemoteProtocol::Sftp {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid SFTP username",
+            ));
+        }
+    }
+    if let Some(p) = &url.password {
+        reject_control_chars(p, "password")?;
+    }
+    Ok(())
+}
+
+fn unescape_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Passes curl credentials via `-K -` stdin so passwords never appear on the process command line.

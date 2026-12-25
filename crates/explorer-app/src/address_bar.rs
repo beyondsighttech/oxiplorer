@@ -12,8 +12,9 @@ use windows::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETSEL};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Shell::{SHAutoComplete, SHACF_FILESYS_DIRS};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetWindowTextW, MoveWindow, SendMessageW, SetWindowTextW, ES_AUTOHSCROLL,
-    HMENU, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_BORDER, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, GetWindowTextLengthW, GetWindowTextW, MoveWindow, SendMessageW,
+    SetWindowTextW, ES_AUTOHSCROLL, HMENU, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_BORDER,
+    WS_CHILD, WS_TABSTOP, WS_VISIBLE,
 };
 
 pub const ID_BTN_BACK: usize = 2101;
@@ -256,8 +257,9 @@ fn create_btn(parent: HWND, id: usize, caption: &str, acc_name: &str) -> Win32Re
 }
 
 fn read_edit_text(hwnd: HWND) -> String {
-    let mut buf = [0u16; 1024];
-    // SAFETY: `hwnd` is a valid Edit control and `buf` is stack-allocated.
+    // SAFETY: Query exact text length so long paths (`longPathAware`) and search queries are never truncated.
+    let len_hint = unsafe { GetWindowTextLengthW(hwnd) }.max(0) as usize;
+    let mut buf = vec![0u16; len_hint + 1];
     let len = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
     from_wide(&buf[..len.min(buf.len())])
 }
